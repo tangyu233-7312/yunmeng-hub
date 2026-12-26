@@ -357,7 +357,7 @@ def run_self_check(args: argparse.Namespace) -> int:
             )
             return 1
         try:
-            with httpx.Client(timeout=10.0) as client:
+            with httpx.Client(timeout=10.0, trust_env=False) as client:
                 resp = client.get(url)
             if resp.status_code == 200:
                 payload = resp.json()
@@ -391,36 +391,31 @@ def run_self_check(args: argparse.Namespace) -> int:
 
     if bad or payload.get("status") != "ok":
         print(f"[self-check] FAILED  服务起来了但组件不可用：{bad or payload.get('status')}", flush=True)
-        print("[self-check] 提示：自检时若用了临时 --data-dir，请用 --env-file 指向真实 .env，"
-              "否则数据库口令读不到，这里必然失败。", flush=True)
+        print("[self-check] 请检查失败组件的配置、模型缓存与日志。", flush=True)
         _shutdown(server, thread)
         return 1
 
+    # 使用离线嵌入时实际执行推理。外部 API 模式避免额外付费请求。
+    embedding = components.get("vector_store", {}).get("detail", {}).get("embedding", {})
+    if embedding.get("backend") == "onnx_default":
+        from app.db.chroma import check_vector_store
+
+        if check_vector_store(probe=True).get("status") != "ok":
+            print("[self-check] FAILED  本地向量推理未通过", flush=True)
+            _shutdown(server, thread)
+            return 1
+        print("[self-check] 本地 ONNX 推理通过", flush=True)
     print("[self-check] OK  所有组件均为 ok", flush=True)
     _shutdown(server, thread)
     return 0
 
 
 def _shutdown(server, thread) -> None:
-    """请求 uvicorn 退出并等它真的结束。
-
-    ★ 这里踩过一个很难查的坑（实测抓到）：原版在 `should_exit` 之后只 join 15 秒，
-      超时就 `os._exit(0)`。而 **PyInstaller 的 exe 是"bootloader 父进程 + 真身子进程"**：
-      子进程被硬杀时，bootloader 会把退出码报成 **-1**（而不是我们想要的 0）。
-      于是 `--self-check` 明明所有组件都 ok，调用方看到的却是失败 ——
-      而且它只在"打包产物 + 有人看退出码"时出现，在开发态完全正常。
-      修法：有序关闭（先关 lifespan/socket，再 join），并把 join 预算放宽到 30 秒；
-      只有真的关不掉才强杀（那时至少要留下日志）。
-    """
+    """正常结束应用生命周期。退出超时应使自检失败。"""
     server.should_exit = True
-    if getattr(server, "force_exit", None) is not None:
-        server.force_exit = True
     thread.join(timeout=30)
     if thread.is_alive():
-        print("[self-check] 警告：uvicorn 未在 30s 内退出，强制结束进程", flush=True)
-        sys.stdout.flush()
-        sys.stderr.flush()
-        os._exit(0)
+        raise RuntimeError("自检服务未在 30 秒内退出")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -462,6 +457,7 @@ if __name__ == "__main__":
     #   `sys.exit` 会走 Python 的解释器关闭流程，而我们的自检刚跑过 uvicorn
     #   （线程/事件循环的残留）—— 那一段可能让**退出码变得不可预期**（实测出现过 -1）。
     #   退出码是 `--self-check` 的唯一契约，必须绝对可靠。
+    exit_code = main()
     sys.stdout.flush()
     sys.stderr.flush()
-    os._exit(main())
+    os._exit(exit_code)

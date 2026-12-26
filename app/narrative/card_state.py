@@ -591,35 +591,3 @@ def latest(session_id: int, db: Any = None) -> dict[str, Any] | None:
     except Exception as exc:  # noqa: BLE001 - 读失败 = "没有卡状态"，界面照常显示系统状态栏
         logger.warning("卡状态读库失败 | session_id={} err={}", session_id, exc)
         return None
-
-
-def record_drift(session_id: int, diff: dict[str, Any], db: Any = None) -> None:
-    """把一次漂移检查结果写回最新那行（面板上要能看到"上一轮少了哪些字段"）。"""
-    own = db is None
-    try:
-        from sqlalchemy import select
-
-        from app.db.models.card_state import CardState
-
-        if own:
-            from app.db.mysql import get_session_factory
-
-            db = get_session_factory()()
-        try:
-            row = db.scalar(
-                select(CardState)
-                .where(CardState.session_id == session_id)
-                .order_by(CardState.updated_at.desc(), CardState.id.desc())
-                .limit(1)
-            )
-            if row is None:
-                return
-            row.drift_json = dumps(diff)
-            db.flush()
-            if own:
-                db.commit()
-        finally:
-            if own:
-                db.close()
-    except Exception as exc:  # noqa: BLE001 - 同上：诊断信息写不进去也不该影响回复
-        logger.warning("卡状态漂移结果写库失败 | session_id={} err={}", session_id, exc)

@@ -9,6 +9,7 @@
    ============================================================ */
 
 import { api } from 'hne/api';
+import { icon } from 'hne/folio';
 import {
   $,
   $$,
@@ -285,9 +286,9 @@ async function renderProviderList(root, signal) {
 
       const testCell =
         p.last_test_ok === true
-          ? `<span class="badge ok">连通正常</span><div class="small faint">${esc(fmtRelative(p.last_tested_at))}</div>`
+          ? `<span class="badge ok">连通正常</span><div class="small faint">${esc(fmtRelative(p.last_tested_at, true))}</div>`
           : p.last_test_ok === false
-            ? `<span class="badge danger">连通失败</span><div class="small faint">${esc(fmtRelative(p.last_tested_at))}</div>`
+            ? `<span class="badge danger">连通失败</span><div class="small faint">${esc(fmtRelative(p.last_tested_at, true))}</div>`
             : '<span class="badge neutral">未测试</span>';
 
       return `
@@ -328,7 +329,7 @@ async function renderProviderList(root, signal) {
       <div>
         <h1>模型配置</h1>
         <div class="sub">
-          配置任意厂商的大模型端点。密钥用 Fernet 加密后入库，响应里只回显脱敏形式（如 sk-s****3456）。
+          连接模型服务并测试可用性。密钥加密保存，列表只显示部分字符。
         </div>
       </div>
       <div class="page-actions"><button class="btn" id="btn-new">+ 新增配置</button></div>
@@ -349,9 +350,9 @@ async function renderProviderList(root, signal) {
              </table>
            </div>`
         : `<div class="empty">
-             <div class="big">🔌</div>
+             <div class="big">${icon('providers',34)}</div>
              <div><strong>还没有任何模型配置</strong></div>
-             <div class="small mt8">点右上角「新增配置」开始。建议先用表单里的「试连」确认能通，再保存。</div>
+             <div class="small mt8">选择「新增配置」，填写接口与密钥，试连成功后保存。</div>
            </div>`
     }`,
   );
@@ -433,7 +434,12 @@ function attachProviderListeners(root, signal) {
 /* ==================================================================
    新增 / 编辑表单
    ================================================================== */
-function openForm(root, existing) {
+// 会话首次配置复用同一份表单。创建成功后由调用页面决定是否绑定。
+export function createSessionProvider(onCreated) {
+  openForm(null, null, onCreated);
+}
+
+function openForm(root, existing, onCreated = null) {
   const isEdit = Boolean(existing);
   const g = existing?.generation || {
     temperature: 0.8,
@@ -443,7 +449,7 @@ function openForm(root, existing) {
   };
 
   const m = modal({
-    title: isEdit ? `编辑配置 · ${existing.name}` : '新增模型配置',
+    title: isEdit ? `编辑配置 · ${existing.name}` : onCreated ? '为当前会话配置模型' : '新增模型配置',
     width: 'wide',
     bodyHTML: `
       <div class="grid" style="grid-template-columns:1fr 1fr;gap:22px">
@@ -458,16 +464,14 @@ function openForm(root, existing) {
             'provider_type',
             PROVIDER_TYPES,
             existing?.provider_type || 'openai_compatible',
-            '决定用哪套请求格式。协议差异全部由适配层吸收，上层代码零感知。',
+            '按服务商文档选择对应的接口协议。',
           )}
           ${textField('API 地址', 'base_url', existing?.base_url || 'https://api.deepseek.com', {
-            hint:
-              '★ 必须正好填到<b>版本目录</b>为止（本项目的请求地址 = 这个地址 + /chat/completions）。' +
-              '<br>少填一段或把完整路径粘进来，都会得到「模型不存在」这类<b>误导性</b>报错。',
+            hint: '填服务商提供的 Base URL，保留版本号（如 /v1）。无需手动加 /chat/completions。',
           })}
           <div class="field" style="margin-top:-6px">
             <div class="hint">
-              常见写法（点一下直接填入）：
+              选择服务商可自动填入地址和示例模型
               <div class="row tight mt8" style="flex-wrap:wrap;gap:6px" id="url-presets">
                 ${BASE_URL_PRESETS.map(
                   (p, i) =>
@@ -583,7 +587,7 @@ function openForm(root, existing) {
       </div>`,
     footHTML: `
       <button class="btn sec" data-close>取消</button>
-      <button class="btn" id="btn-save">${isEdit ? '保存修改' : '创建配置'}</button>`,
+      <button class="btn" id="btn-save">${isEdit ? '保存修改' : onCreated ? '创建并绑定当前会话' : '创建配置'}</button>`,
   });
 
   /* ---- 备用模型下拉：异步拉一次自己的配置列表（模板里拿不到列表） ---- */
@@ -727,7 +731,12 @@ function openForm(root, existing) {
         await api.patch(`/providers/${existing.id}`, body);
         toastOk('配置已更新');
       } else {
-        await api.post('/providers', body);
+        const created = await api.post('/providers', body);
+        if (onCreated) {
+          m.close();
+          await onCreated(created.id);
+          return;
+        }
         toastOk('配置已创建');
       }
       m.close();
@@ -776,17 +785,6 @@ function openTestDialog(res) {
     title: res.ok ? '连通性测试：正常' : '连通性测试：失败',
     width: 'wide',
     bodyHTML: testResultHTML(res),
-    footHTML: '<button class="btn sec" data-close>关闭</button>',
-  });
-}
-
-/** 把任意 JSON 结果丢进弹窗展示（健康检查详情、调试数据都用它） */
-function openJsonDialog(title, data) {
-  modal({
-    title,
-    bodyHTML: `
-      <pre class="small mono" style="background:var(--surface-2);padding:12px;border-radius:6px;
-        overflow:auto;max-height:52vh;white-space:pre-wrap">${esc(JSON.stringify(data, null, 2))}</pre>`,
     footHTML: '<button class="btn sec" data-close>关闭</button>',
   });
 }

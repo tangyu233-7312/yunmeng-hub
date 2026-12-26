@@ -201,7 +201,7 @@ def sampling_to_out(sampling: dict[str, Any]) -> PresetSamplingOut:
     if ignored:
         out.note = (
             "标注为「本地推理引擎参数」的项发给云端 OpenAI 兼容接口会被**静默忽略**"
-            "（实测同类现象见 docs/pitfalls.md 第 4 条）。本系统照常保存，但不假装它们生效。"
+            "（实测同类现象见 docs/pitfalls.md）。本系统照常保存，但不假装它们生效。"
         )
     return out
 

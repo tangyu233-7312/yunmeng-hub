@@ -1,3 +1,4 @@
+@layer console {
 /* ============================================================
    异构大模型交互式叙事引擎 —— 前端样式
    纯手写 CSS，无框架、无构建步骤
@@ -1246,3 +1247,4 @@ body.log-open .topbar {
 .state-quest { margin-right: 6px; color: var(--text-dim); }
 .state-quest.done { color: var(--ok); text-decoration: line-through; }
 .state-quest.failed { color: var(--danger); text-decoration: line-through; }
+}

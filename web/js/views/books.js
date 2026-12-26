@@ -8,9 +8,11 @@
    ============================================================ */
 
 import { api } from 'hne/api';
+import { icon } from 'hne/folio';
 import {
   $,
   buttonLoading,
+  bindLibraryFilters,
   emptyState,
   esc,
   fmtRelative,
@@ -35,9 +37,10 @@ let activeSignal = null;
  *   布尔标志无法区分"绑的是哪一批"：上一批的监听器已经随信号失效了，
  *   但标志还写着"绑过了"，于是新的批次永远绑不上 ——
  *   表现就是"这个页面的按钮全部点不动"。
- *   （同类事故：docs/pitfalls.md 第 22 条。）
+ *   （同类事故：docs/pitfalls.md。）
  */
 let boundSignal = null;
+let listRevision = 0;
 
 
 /* ==================================================================
@@ -57,9 +60,9 @@ export async function renderBooks(root, ctx = {}) {
  * 留在「加载中…」上（用户反馈过：世界书页点开编辑、不保存直接关掉，
  * 整页就永远停在"加载中"，既没有报错也没有出口）。
  */
-async function renderBookList(root, signal) {
+async function renderBookList(root, signal, filter = false) {
   try {
-    await renderBookListInner(root, signal);
+    await renderBookListInner(root, signal, filter);
   } catch (err) {
     const cur = activeSignal?.signal;
     if (cur?.aborted) return;
@@ -70,19 +73,21 @@ async function renderBookList(root, signal) {
   }
 }
 
-async function renderBookListInner(root, signal) {
+async function renderBookListInner(root, signal, filter) {
   // ★ 一律用**当前批次**的信号绑监听器（绝不用调用方传进来的旧信号：
   //   旧信号可能已经 abort，监听器会被绑成"一诞生就是死的"，
-  //   表现就是"这个页面的按钮全都点不动"，见 docs/pitfalls.md 第 22 条）。
+  //   表现就是"这个页面的按钮全都点不动"，见 docs/pitfalls.md）。
   const bindSignal = activeSignal?.signal ?? signal;
   if (!bindSignal) {
     console.error('[books] 没有可用的监听器信号，本页按钮会全部失效');
     return;
   }
   /** ★ 动 DOM 之前先确认"我还是当前这一批"，否则会覆盖新批次的画面 */
-  const isCurrent = () => activeSignal?.signal === signal && !signal?.aborted;
+  const revision = ++listRevision;
+  const isCurrent = () => revision === listRevision && activeSignal?.signal === signal && !signal?.aborted;
   if (!isCurrent()) return;
-  mount(root, `<div class="empty"><div class="big">⏳</div><div>加载中…</div></div>`);
+  const results = filter && $('#library-results', root);
+  if (!results) mount(root, '<div class="empty">正在加载…</div>');
 
   let page;
   try {
@@ -94,11 +99,11 @@ async function renderBookListInner(root, signal) {
         offset: (state.page - 1) * state.limit,
       },
       // ★ 20 秒没响应就报错给"重试"按钮，不让页面永远转圈
-      { timeoutMs: 20000 },
+      { timeoutMs: 20000, signal },
     );
   } catch (err) {
     if (!isCurrent()) return;
-    mountError(root, err.toDisplay ? err.toDisplay() : String(err), () =>
+    mountError(results || root, err.toDisplay ? err.toDisplay() : String(err), () =>
       renderBookList(root, activeSignal?.signal),
     );
     return;
@@ -110,7 +115,7 @@ async function renderBookListInner(root, signal) {
       (b) => `
       <div class="cc" data-id="${b.id}">
         <div class="cc-top">
-          <div class="cc-avatar" style="background:var(--warn-soft);color:var(--warn)">📖</div>
+          <div class="cc-avatar" style="background:var(--warn-soft);color:var(--warn)">${icon('books',24)}</div>
           <div class="cc-headline">
             <div class="cc-name" title="${esc(b.name || '')}">${esc(b.display_name)}</div>
             <div class="cc-desc">${esc(b.description || '（没有简介）')}</div>
@@ -135,15 +140,35 @@ async function renderBookListInner(root, signal) {
 
   const totalPages = Math.max(1, Math.ceil(page.total / state.limit));
 
-  mount(
-    root,
-    `
+  const items = `
+    <div class="small muted mb8">共 <b>${page.total}</b> 本 · 第 ${state.page} / ${totalPages} 页</div>
+
+    ${
+      page.items.length
+        ? `<div class="grid books" data-view="books">${cards}</div>`
+        : state.q
+          ? emptyState(icon('search',32), '没有匹配的世界书', '换个关键词，或重置筛选条件。')
+          : emptyState(icon('books',34), '还没有世界书', '从角色卡中提取设定，或新建一本世界书。')
+    }
+
+    ${
+      totalPages > 1
+        ? `<div class="center mt20">
+             <button class="btn sec sm" id="pg-prev" ${state.page <= 1 ? 'disabled' : ''}>← 上一页</button>
+             <span class="muted" style="margin:0 12px">${state.page} / ${totalPages}</span>
+             <button class="btn sec sm" id="pg-next" ${state.page >= totalPages ? 'disabled' : ''}>下一页 →</button>
+           </div>`
+        : ''
+    }`;
+  if (results) {
+    mount(results, items);
+  } else {
+    mount(root, `
     <div class="page-head">
       <div>
         <h1>世界书</h1>
         <div class="sub">
-          描述「这个故事发生在什么样的世界里」。一本世界书可以被多张角色卡共用，
-          删角色卡时也可以选择保留它。
+          整理人物关系、地点和背景设定，供多张角色卡共用。
         </div>
       </div>
       <div class="page-actions">
@@ -158,30 +183,11 @@ async function renderBookListInner(root, signal) {
       <button class="btn sec sm" id="btn-reset">重置</button>
     </div>
 
-    <div class="small muted mb8">共 <b>${page.total}</b> 本 · 第 ${state.page} / ${totalPages} 页</div>
-
-    ${
-      page.items.length
-        ? `<div class="grid books" data-view="books">${cards}</div>`
-        : emptyState('📖', '还没有世界书', '世界书可以从角色卡 PNG/JSON 里自动提取，也可以在这里手动新建。')
-    }
-
-    ${
-      totalPages > 1
-        ? `<div class="center mt20">
-             <button class="btn sec sm" id="pg-prev" ${state.page <= 1 ? 'disabled' : ''}>← 上一页</button>
-             <span class="muted" style="margin:0 12px">${state.page} / ${totalPages}</span>
-             <button class="btn sec sm" id="pg-next" ${state.page >= totalPages ? 'disabled' : ''}>下一页 →</button>
-           </div>`
-        : ''
-    }`,
-  );
-
-  // ★ 事件分两类绑（详见 cards.js 里的同一段说明）：
-  //   · 工具栏节点属于本次渲染出来的 DOM，mount() 会换掉它们 → **每次渲染后都要重绑**；
-  //   · 挂在常驻 #view 上的 data-act 委托 → **每批只绑一次**，重复绑会一次点击弹 N 个窗。
-  if (bindSignal.aborted) return;
-  bindToolbar(root);
+    <section id="library-results" aria-live="polite">${items}</section>`);
+    bindToolbar(root, bindSignal);
+  }
+  bindPagination(root);
+  // 结果节点会被替换，挂在常驻视图的事件委托每批只能绑定一次。
   if (boundSignal !== bindSignal) {
     boundSignal = bindSignal;
     bindBookActions(root, bindSignal);
@@ -189,21 +195,21 @@ async function renderBookListInner(root, signal) {
 }
 
 /** 工具栏：属于本次渲染出来的节点，每次渲染后都要重绑 */
-function bindToolbar(root) {
-  let debounce;
-  $('#f-q', root).addEventListener('input', (e) => {
-    clearTimeout(debounce);
-    debounce = setTimeout(() => {
-      state.q = e.target.value.trim();
-      state.page = 1;
-      renderBookList(root, activeSignal?.signal);
-    }, 350);
-  });
+function bindToolbar(root, signal) {
+  bindLibraryFilters(root, q => {
+    listRevision++;
+    state.q = q;
+    state.page = 1;
+  }, () => renderBookList(root, signal, true));
   $('#btn-reset', root).addEventListener('click', () => {
     state.q = '';
     state.page = 1;
     renderBookList(root, activeSignal?.signal);
   });
+  $('#btn-new', root).addEventListener('click', () => openBookEditor(root, null));
+}
+
+function bindPagination(root) {
   $('#pg-prev', root)?.addEventListener('click', () => {
     state.page = Math.max(1, state.page - 1);
     renderBookList(root, activeSignal?.signal);
@@ -212,7 +218,6 @@ function bindToolbar(root) {
     state.page += 1;
     renderBookList(root, activeSignal?.signal);
   });
-  $('#btn-new', root).addEventListener('click', () => openBookEditor(root, null));
 }
 
 /** 列表里「查看 / 编辑」「删除」：委托在常驻 #view 上，每批只绑一次 */

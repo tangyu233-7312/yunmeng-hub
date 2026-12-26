@@ -3,7 +3,7 @@
 # ----------------------------------------------------------------------------
 #  ★ 本文件必须带 UTF-8 BOM，否则 PowerShell 5.1 按 ANSI 读，中文全乱码。
 #
-#  产物：release\云梦枢 Web <版本>.zip
+#  产物：release\YunMengHub-Web-<版本>.zip
 #        = backend\（复用桌面版的打包后端：同一个 backend.exe，同一份 web/ 前端）
 #        + 启动云梦枢.cmd + start.ps1 + 使用说明.txt
 #
@@ -50,7 +50,7 @@ Write-Host "[1/5] 版本：$version"
 
 $slug = "云梦枢 Web $version"
 $stageDir = Join-Path $StageRoot $slug
-$zipPath = Join-Path $ReleaseDir "$slug.zip"
+$zipPath = Join-Path $ReleaseDir "YunMengHub-Web-$version.zip"
 
 # ---------------------------------------------------------------------------
 #  2) 后端产物：没有（或要求重建）就先构建
@@ -122,11 +122,14 @@ if ($Verify) {
 
         # ★ 用临时数据目录，别去动真实的 %APPDATA%\云梦枢
         $dataDir = Join-Path $tmp 'verify-data'
+        $saved = @(Get-ChildItem Env: | Where-Object Name -Like 'HNE_*')
+        foreach ($item in $saved) { Remove-Item -LiteralPath "Env:$($item.Name)" }
+        $env:HNE_DB_BACKEND = 'sqlite'
         $env:HNE_DATA_DIR = $dataDir
         $verifyExe = Join-Path $root 'backend\backend.exe'
         $proc = Start-Process -FilePath $verifyExe `
             -ArgumentList @('--host', '127.0.0.1', '--port', "$VerifyPort") `
-            -PassThru -NoNewWindow -RedirectStandardOutput (Join-Path $tmp 'out.log') `
+            -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path $tmp 'out.log') `
             -RedirectStandardError (Join-Path $tmp 'err.log')
 
         $deadline = (Get-Date).AddSeconds(180)
@@ -161,7 +164,8 @@ if ($Verify) {
         Write-Host '      验证通过：解压即用、组件全 ok、控制台可访问' -ForegroundColor Green
     } finally {
         if ($proc -and -not $proc.HasExited) { Stop-Process -Id $proc.Id -Force }
-        Remove-Item Env:\HNE_DATA_DIR -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath 'Env:HNE_DATA_DIR','Env:HNE_DB_BACKEND' -ErrorAction SilentlyContinue
+        foreach ($item in $saved) { Set-Item -LiteralPath "Env:$($item.Name)" -Value $item.Value }
         Start-Sleep -Milliseconds 300
         if (Test-Path $tmp) { Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue }
     }
@@ -184,5 +188,4 @@ Write-Host '====================================================================
 Write-Host " 完成：$zipPath"
 Write-Host " SHA256：$hash"
 Write-Host '======================================================================'
-Write-Host ' 上传到 GitHub Release 时，文件名会被清洗成 ASCII（中文与空格 → -）。'
 Write-Host ''

@@ -60,17 +60,7 @@ function remember(entry) {
     url: String(entry.url || ''),
     status: Number(entry.status) || 0,
     requestId: entry.requestId || '',
-    // ★★ 这里**只允许**取响应体里的 `message` 一个字段，而且必须截断。
-    //
-    //   为什么这条注释写得这么啰嗦：诊断文本会被用户**贴给别人**，
-    //   而响应体里同时躺着别的东西（`detail` 里有厂商返回的原始报文预览）。
-    //   只取 `message` 是安全的，因为后端保证它是**写死的短句**
-    //   （如"登录成功"、"未找到该角色卡"），从不包含对话或提示词内容 ——
-    //   这一点在 tests/test_frontend_contracts.py 里有静态断言钉着，
-    //   在 scripts/ui_probe.py 的「13.关于」一节还有一条动态断言
-    //   （真的造一次错误，检查生成的文本里不含密钥/对话正文）。
-    //   想在这里加别的字段之前，请先想清楚"它会不会带出用户内容"。
-    message: String(entry.responseBody?.message || entry.error || '').slice(0, 120),
+    message: String(entry.code || entry.error || '').slice(0, 80),
   });
   if (errors.length > MAX_ERRORS) errors.length = MAX_ERRORS;
 }
@@ -80,6 +70,7 @@ export function initDiagnostics() {
   if (initDiagnostics._done) return;
   initDiagnostics._done = true;
   onRequestLogged(remember);
+  window.addEventListener('hne-session-end', clearErrors);
 }
 
 /** 供界面显示"有几条错误"（没有就不显示）。 */

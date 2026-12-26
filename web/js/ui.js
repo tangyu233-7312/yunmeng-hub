@@ -35,30 +35,31 @@ export function mount(container, html) {
 }
 
 /* ---------------- 格式化 ---------------- */
-export function fmtDate(value) {
+// 仅数据库默认生成的无时区时间按 SQLite 的 UTC 解析。已有偏移或本地写入的时间保持原样。
+function parseClock(value, local) {
+  const utc = !local && document.body.dataset.dbClock === 'utc' &&
+    /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?$/.test(value);
+  return new Date(utc ? value + 'Z' : value);
+}
+
+export function fmtDate(value, local = false) {
   if (!value) return '—';
-  const d = new Date(value);
+  const d = parseClock(value, local);
   if (Number.isNaN(d.getTime())) return String(value);
   const p = (n) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
-export function fmtRelative(value) {
+export function fmtRelative(value, local = false) {
   if (!value) return '—';
-  const t = new Date(value).getTime();
+  const t = parseClock(value, local).getTime();
   if (Number.isNaN(t)) return '—';
   const diff = Date.now() - t;
   if (diff < 60_000) return '刚刚';
   if (diff < 3600_000) return `${Math.floor(diff / 60_000)} 分钟前`;
   if (diff < 86400_000) return `${Math.floor(diff / 3600_000)} 小时前`;
   if (diff < 30 * 86400_000) return `${Math.floor(diff / 86400_000)} 天前`;
-  return fmtDate(value);
-}
-
-/** 角色名首字（没有头像时显示） */
-export function initials(name) {
-  const s = String(name || '?').trim();
-  return s ? s[0].toUpperCase() : '?';
+  return fmtDate(value, local);
 }
 
 /* ---------------- 轻提示 ---------------- */
@@ -86,10 +87,10 @@ export const toastWarn = (m) => toast(m, 'warn', 5600);
 export function modal({ title, bodyHTML = '', footHTML = '', width = '' } = {}) {
   const mask = h(`
     <div class="modal-mask">
-      <div class="modal ${width}">
+      <div class="modal ${width}" role="dialog" aria-modal="true" aria-label="${esc(title)}" tabindex="-1">
         <div class="modal-head">
           <h2>${esc(title)}</h2>
-          <button class="x-btn" data-close>×</button>
+          <button class="x-btn" aria-label="关闭" data-close>×</button>
         </div>
         <div class="modal-body">${bodyHTML}</div>
         <div class="modal-foot">${footHTML}</div>
@@ -101,12 +102,33 @@ export function modal({ title, bodyHTML = '', footHTML = '', width = '' } = {}) 
   const body = $('.modal-body', mask);
   const foot = $('.modal-foot', mask);
 
+  const lifetime = new AbortController();
+  const before = document.activeElement;
+  const top = () => mask.parentNode?.lastElementChild === mask;
   function close() {
+    if (!mask.isConnected) return;
+    const active = top();
     mask.remove();
+    lifetime.abort();
     document.removeEventListener('keydown', onKey);
+    if (active && before?.isConnected) before.focus({ preventScroll: true });
   }
   function onKey(e) {
-    if (e.key === 'Escape') close();
+    if (!top() || e.defaultPrevented || e.isComposing) return;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      close();
+    } else if (e.key === 'Tab') {
+      const focusable = [...mask.querySelectorAll('a[href],button,input,textarea,select,[tabindex="0"]')]
+        .filter(el => !el.disabled && el.getClientRects().length && el.tabIndex >= 0);
+      const first = focusable[0], last = focusable.at(-1);
+      if (!first) return;
+      if (!mask.contains(document.activeElement) ||
+          (e.shiftKey ? document.activeElement === first : document.activeElement === last)) {
+        e.preventDefault();
+        (e.shiftKey ? last : first).focus();
+      }
+    }
   }
   document.addEventListener('keydown', onKey);
 
@@ -117,9 +139,13 @@ export function modal({ title, bodyHTML = '', footHTML = '', width = '' } = {}) 
 
   // 弹窗里的第一个输入框自动聚焦，省一次点击
   const firstInput = $('input:not([type=checkbox]), textarea, select', body);
-  if (firstInput) setTimeout(() => firstInput.focus(), 30);
+  requestAnimationFrame(() => {
+    if (top() && !mask.contains(document.activeElement)) {
+      (firstInput?.getClientRects().length ? firstInput : $('.x-btn', mask)).focus({ preventScroll: true });
+    }
+  });
 
-  return { root: mask, body, foot, close };
+  return { root: mask, body, foot, close, signal: lifetime.signal };
 }
 
 /**
@@ -1173,6 +1199,26 @@ export function mountError(container, message, onRetry) {
   $('[data-retry]', container)?.addEventListener('click', () => onRetry?.());
 }
 
+// 只刷新结果区，保留焦点、光标位置、输入法组合态。两项条件一起读取。
+export function bindLibraryFilters(root, change, refresh) {
+  const query = $('#f-q', root);
+  const tag = $('#f-tag', root);
+  let timer;
+  function schedule(e) {
+    clearTimeout(timer);
+    change(query.value.trim(), tag?.value.trim() || '');
+    if (e.isComposing || e.type === 'compositionstart') return;
+    timer = setTimeout(() => {
+      if (root.contains(query)) refresh();
+    }, 300);
+  }
+  for (const input of [query, tag].filter(Boolean)) {
+    input.addEventListener('compositionstart', schedule);
+    input.addEventListener('compositionend', schedule);
+    input.addEventListener('input', schedule);
+  }
+}
+
 export function emptyState(icon, title, desc = '') {
   return `
     <div class="empty">
@@ -1180,13 +1226,4 @@ export function emptyState(icon, title, desc = '') {
       <div><strong>${esc(title)}</strong></div>
       ${desc ? `<div class="small mt8">${esc(desc)}</div>` : ''}
     </div>`;
-}
-
-/** 判断字符串里是否是"看起来像 JSON"的内容 */
-export function safeJson(value) {
-  try {
-    return JSON.stringify(value, null, 2);
-  } catch {
-    return String(value);
-  }
 }

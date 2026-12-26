@@ -120,3 +120,18 @@ test('flush publishes a pending final delta and cancels its scheduled frame', as
     assert.equal(buffer.flush(), false);
   });
 });
+
+test('思考流按帧追加，保留协议示例并在结束时刷出尾字', async () => {
+  const { ReasoningBuffer } = await bufferModule;
+  await withFrameClock((frames, tick) => {
+    const chunks = [];
+    const buffer = new ReasoningBuffer(text => chunks.push(text));
+    for (const c of '正文里有 <state> 标签') buffer.append(c);
+    assert.equal(frames.size, 1);
+    tick();
+    buffer.append('。');
+    buffer.flush();
+    assert.deepEqual(chunks, ['正文里有 <state> 标签', '。']);
+    assert.equal(frames.size, 0);
+  });
+});

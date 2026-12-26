@@ -21,7 +21,7 @@ from typing import Any
 
 from loguru import logger
 from sqlalchemy import func, or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 
 from app.core.exceptions import BadRequestError, NotFoundError
 from app.narrative import branch as branch_mod
@@ -31,7 +31,7 @@ from app.narrative import presets
 from app.narrative import state as state_mod
 from app.narrative import card_state as card_state_mod
 from app.narrative import state_schema as state_schema_mod
-from app.narrative import streaming
+from app.narrative import streaming, timeline
 from app.narrative import translate as translate_mod
 from app.narrative import vn as vn_mod
 from app.db.models import (
@@ -146,7 +146,8 @@ def _last_message_map(db: Session, session_ids: list[int]) -> dict[int, Message]
         .subquery()
     )
     rows = db.scalars(
-        select(Message).where(Message.id.in_(select(latest_ids.c[0])))
+        select(Message).options(load_only(Message.id, Message.session_id, Message.content, Message.role, Message.translation_json))
+        .where(Message.id.in_(select(latest_ids.c[0])))
     ).all()
     return {row.session_id: row for row in rows}
 
@@ -208,6 +209,8 @@ def _session_warnings(session: NarrativeSession) -> list[str]:
         warnings.append("关联的角色卡已被删除，对话将不再注入人设设定")
     if session.llm_provider_id is None:
         warnings.append("尚未选择模型配置（或原配置已被删除），无法继续对话")
+    if session.timeline_warning:
+        warnings.append(session.timeline_warning)
     return warnings
 
 
@@ -436,7 +439,7 @@ def summary_coverage(session: Any) -> dict[str, int] | None:
     return {"from_round": from_round, "to_round": to_round}
 
 
-def _memory_summary_state(session: Any, messages: list[Any]) -> dict[str, Any]:
+def _memory_summary_state(session: Any, messages: list[Any], rounds: int) -> dict[str, Any]:
     """给会话详情用的记忆总结状态（**不触发任何模型调用**）。
 
     ★ 为什么要放在会话详情里：横幅要在**打开会话时**就能出现，
@@ -445,7 +448,7 @@ def _memory_summary_state(session: Any, messages: list[Any]) -> dict[str, Any]:
     from app.narrative import summary as summary_mod
 
     settings = summary_mod.load_settings(session)
-    reminder = summary_mod.reminder_state(session, messages, settings)
+    reminder = summary_mod.reminder_state(session, messages, settings, total_rounds=rounds)
     coverage = summary_coverage(session)
     return {
         "enabled": bool(settings.get("enabled")),
@@ -826,7 +829,17 @@ def serialize_detail(
     from app.narrative import branch as branch_mod
 
     branch_info = branch_mod.serialize_group(db, session)
+    # 会话详情只需一份全局统计，不再额外查询轮数、token 总和与完整的推理正文。
+    from app.narrative.summary import count_rounds, SummaryRow
 
+    summary_rows = messages
+    if messages_truncated:
+        summary_rows = [SummaryRow(*row) for row in db.execute(
+            select(Message.id, Message.role, Message.token_count)
+            .where(Message.session_id == session.id).order_by(Message.id)
+        )]
+    rounds = count_rounds(summary_rows)
+    history_tokens = sum(m.token_count or 0 for m in summary_rows)
     return SessionDetail(
         id=session.id,
         title=session.title,
@@ -845,7 +858,7 @@ def serialize_detail(
         # ★ 覆盖区间（第 X~Y 轮）：界面据此说明"这份前情提要管到哪儿"
         summary_coverage=summary_coverage(session),
         # ★ 记忆总结的开关/提醒状态：会话页据此渲染「该总结了」横幅与记忆面板
-        memory_summary=_memory_summary_state(session, messages),
+        memory_summary=_memory_summary_state(session, summary_rows, rounds),
         state=state_mod.load_state(session) or None,
         # ★ 状态栏格式：界面按它渲染（字段、类型、图标都由卡/世界书决定）。
         #   空 schema 也照传（字段为空数组），界面据此显示"该卡未定义状态栏格式"。
@@ -860,7 +873,9 @@ def serialize_detail(
         message_count=session.message_count,
         # ★ 轮次（一问一答算一轮；口径与 summary.count_rounds 一致）。
         #   按**整条会话**算，不受 messages 被截断影响。
-        round_count=round_count_map(db, [session.id]).get(session.id, 0),
+        round_count=rounds,
+        history_tokens=history_tokens,
+        reported_tokens=session.reported_tokens,
         # ★ 这一轮是不是**正在生成**（可能发生在后台：用户切走了，服务端继续写完）。
         #   界面据此显示"AI 正在写这条回复…"并轮询，而不是让用户看到
         #   "自己那句话孤零零摆在那里"（那是 2026-10-13 反馈的故障现象）。
@@ -968,8 +983,14 @@ def create_session(db: Session, user_id: int, payload) -> NarrativeSession:
         db.get(WorldBook, card.world_book_id) if card is not None and card.world_book_id else None
     )
     provider_id = resolve_provider_id(db, user_id, payload.llm_provider_id)
+    # 必须在落库前核对归属，避免绑定失败却多出一个空会话。
+    if payload.prompt_preset_id is not None:
+        from app.services import prompt_preset_service
+
+        prompt_preset_service.get_preset(db, user_id, payload.prompt_preset_id)
 
     session = NarrativeSession(
+        prompt_preset_id=payload.prompt_preset_id,
         user_id=user_id,
         character_card_id=card.id if card is not None else None,
         llm_provider_id=provider_id,
@@ -978,7 +999,8 @@ def create_session(db: Session, user_id: int, payload) -> NarrativeSession:
         status="active",
         message_count=0,
         total_tokens=0,
-        last_active_at=None,
+        # 创建也是一次活动。空时间会把新会话排在所有聊过的旧会话之后。
+        last_active_at=now(),
     )
     db.add(session)
     # 先 flush 拿到自增主键，才能把开场白挂在它下面
@@ -1183,8 +1205,7 @@ def delete_session(db: Session, user_id: int, session_id: int) -> int:
     # cascade="all, delete-orphan"，所以能自动删干净（这一点由测试真删一次验证）
     db.delete(session)
     db.commit()
-    for images in stale_images:
-        imagegen_service.remove_files(images)
+    timeline.remove_unreferenced(db, stale_images)
     logger.info(
         "删除叙事会话 | user_id={} session_id={} messages={}",
         user_id,
@@ -1290,58 +1311,26 @@ def depth_of_message(
     return int(later)
 
 
-def _recalculate_stats(db: Session, session: NarrativeSession) -> None:
-    """重算会话的消息条数与 token 统计（删除消息后必须调用）。
-
-    ★ 诚实说明这里的口径：
-      `total_tokens` 原本累加的是**模型返回的真实用量**（含输入 token），
-      删消息之后没法精确还原"如果没删会花多少"，所以这里改成
-      「剩余消息的 token_count 之和」—— 数字会变小，是**估算值**。
-      宁可给一个能对上消息列表的估算值，也不要留一个"算不回来"的旧总数，
-      否则界面上会出现"只有 3 条消息却显示累计 12000 token"的迷惑现象。
-    """
-    rows = db.scalars(select(Message).where(Message.session_id == session.id)).all()
-    session.message_count = len(rows)
-    session.total_tokens = int(sum(int(m.token_count or 0) for m in rows))
-    db.commit()
-    db.refresh(session)
-
-
 def delete_messages_from(
     db: Session, session: NarrativeSession, *, after_message_id: int | None, inclusive: bool = False
 ) -> int:
-    """删除「晚于 after_message_id」的全部消息（after 为 None 则全删）。
-
-    inclusive=True 时把这条消息自己也删掉（撤回用）。
-    返回删除条数。消息的长期记忆无法按消息粒度删（记忆是按"一轮对话"存的，
-    且不同会话的记忆用 session_id 过滤），所以这里**不动向量库**；
-    界面上「重新生成」写出的新记忆会与原记忆并存，属于可接受的取舍。
-    """
-    if after_message_id is None:
-        targets = list(
-            db.scalars(select(Message).where(Message.session_id == session.id)).all()
-        )
-    else:
-        condition = (
-            Message.id >= int(after_message_id)
-            if inclusive
-            else Message.id > int(after_message_id)
-        )
-        targets = list(
-            db.scalars(
-                select(Message).where(Message.session_id == session.id, condition)
-            ).all()
-        )
-    # ★ 生图文件不是数据库事务的一部分：先把引用收起来，提交后再 best-effort 删
-    #   （撤回 / 编辑 / 重新生成都会走到这里）。
-    stale_images = [imagegen_service.load_images(message) for message in targets]
-    for message in targets:
-        db.delete(message)
+    """编辑和撤回按同一边界处理，消息和状态在同一事务中提交。"""
+    history = list(db.scalars(select(Message).where(
+        Message.session_id == session.id
+    ).order_by(Message.id)))
+    cut = next((i for i, m in enumerate(history) if m.id == after_message_id), None)
+    if cut is None and after_message_id is not None:
+        raise NotFoundError("找不到这条发言")
+    index = 0 if cut is None else cut + int(not inclusive)
+    prefix, targets = history[:index], history[index:]
+    if not targets:
+        session.total_tokens = sum(m.token_count or 0 for m in prefix)
+        db.commit()
+        return 0
+    checkpoint = history[cut].checkpoint_json if cut is not None else None
+    stale, removed = timeline.truncate(db, session, prefix, targets, checkpoint)
     db.commit()
-    for images in stale_images:
-        imagegen_service.remove_files(images)
-    if targets:
-        _recalculate_stats(db, session)
+    timeline.after_commit(db, session, stale, removed)
     return len(targets)
 
 
@@ -1405,6 +1394,17 @@ def retract_from_message(db: Session, user_id: int, session_id: int, message_id:
     }
 
 
+def apply_message_edit(message: Message, text: str) -> None:
+    """在调用者的事务中同步更新正文，清掉旧正文才有的附属信息。"""
+    from app.narrative.context_manager import estimate_tokens
+
+    message.content = text
+    message.token_count = estimate_tokens(text)
+    message.translation_json = None
+    message.rolls_json = None
+    message.request_key = None
+
+
 def update_user_message(
     db: Session, user_id: int, session_id: int, message_id: int, content: str
 ) -> dict:
@@ -1413,8 +1413,6 @@ def update_user_message(
     ★ 只允许改 user 消息：assistant 回复是模型产物，
       改它等于伪造历史，而且改了之后模型会以为那是自己说过的话。
     """
-    from app.narrative.context_manager import estimate_tokens
-
     session = get_owned_session(db, user_id, session_id)
     message = get_owned_message(db, session, message_id)
     if message.role != "user":
@@ -1427,10 +1425,7 @@ def update_user_message(
     if not text:
         raise BadRequestError("消息内容不能只有空白字符")
 
-    message.content = text
-    message.token_count = estimate_tokens(text)
-    db.commit()
-    db.refresh(message)
+    apply_message_edit(message, text)
 
     deleted = delete_messages_from(db, session, after_message_id=message.id)
     return {

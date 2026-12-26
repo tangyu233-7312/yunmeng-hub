@@ -3,7 +3,14 @@
 .env.*
 !.env.example
 .env-backups/
+*.ymbackup
+*.sqlite
+*.sqlite-*
+*.pfx
+*.p12
+*.env
 *.env.bak
+云梦枢恢复-*/
 *.bak.env
 *.key
 *.pem
@@ -28,11 +35,12 @@ htmlcov/
 /build/
 /dist/
 
-# Runtime data; keep data/test-cards/ under version control
-data/media/
-data/chroma/
-data/logs/
-data/exports/
+# Only the two public example cards belong in the runtime directory.
+/data/*
+!/data/test-cards/
+/data/test-cards/*
+!/data/test-cards/translate-test-emily.json
+!/data/test-cards/translate-test-emily-pure-en.json
 *.sqlite3
 *.sqlite3-wal
 *.sqlite3-shm
@@ -40,11 +48,6 @@ data/exports/
 *.db-wal
 *.db-shm
 *.sql.gz
-data/*.png
-data/*_report.json
-data/*_report.md
-data/benchmark_drift.svg
-data/_*.txt
 
 # Editors, OS metadata and local working notes
 .vscode/
@@ -70,6 +73,7 @@ dist_electron/
 out/
 release/
 desktop/.build-venv/
+desktop/.build-venv-*/
 desktop/dist/
 desktop/build/pyinstaller/
 desktop/build/model-data/

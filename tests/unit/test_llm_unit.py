@@ -1,5 +1,3 @@
-"""Independent business rules; see docs/测试计划.md for risk and scope."""
-
 from __future__ import annotations
 
 import json
@@ -10,6 +8,7 @@ import httpx
 
 import pytest
 
+from tests.unit.mock_provider import mock_provider
 
 from app.core.exceptions import ConfigurationError
 
@@ -42,7 +41,8 @@ def make_provider(
 
     这样测的是真实的请求构造与响应解析逻辑，只是把网络那一层换成了假实现。
     """
-    provider = create_provider(
+    provider = mock_provider(
+        handler,
         provider_type="openai_compatible",
         base_url="https://mock.example.com/v1",
         api_key=api_key,
@@ -51,7 +51,6 @@ def make_provider(
         timeout=30,
         max_retries=max_retries,
     )
-    provider._client = httpx.Client(transport=httpx.MockTransport(handler), timeout=30)
     return provider
 
 

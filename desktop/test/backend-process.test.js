@@ -191,7 +191,6 @@ test('spawnBackend：真的能拿起一个进程并让它跑起来（用 node �
   // ★ 为什么用 node 冒充：`spawnBackend` 完整地走了一遍 spawn（cwd / env / stdio 都真实生效），
   //   而这次 spawn 注定失败（node 没有名为 uvicorn 的模块）—— 失败**正是**我们要的：
   //   它证明"参数真的传到了子进程、cwd 真的是 appRoot、进程真的起来了"。
-  //   真正"后端起得来"由 scripts/smoke_test.py 覆盖（那是它的职责）。
   const { child, pid } = spawnBackend({
     appRoot: dir,
     python: process.execPath,

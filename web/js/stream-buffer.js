@@ -83,3 +83,25 @@ export class StreamTextBuffer {
     return true;
   }
 }
+
+/** 思考内容是字面文本，不参与正文状态标签的解析。 */
+export class ReasoningBuffer {
+  #frame = null;
+  #chunks = [];
+  constructor(write) { this.write = write; }
+  append(delta) {
+    if (!delta) return;
+    this.#chunks.push(delta);
+    if (!this.#frame) {
+      this.#frame = scheduleFrame(() => {
+        this.#frame = null;
+        this.flush();
+      });
+    }
+  }
+  flush() {
+    if (this.#frame) cancelFrame(this.#frame);
+    this.#frame = null;
+    if (this.#chunks.length) this.write(this.#chunks.splice(0).join(''));
+  }
+}

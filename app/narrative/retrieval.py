@@ -273,6 +273,7 @@ def semantic_candidates(
     session_id: int | None,
     query: str,
     top_k: int = DEFAULT_SEMANTIC_TOP_K,
+    visible_ids: set[int] | None = None,
 ) -> tuple[list[Candidate], list[str]]:
     """语义通道：长期记忆按余弦相似度排序。返回 `(候选, 降级说明)`。
 
@@ -304,6 +305,9 @@ def semantic_candidates(
         if not text.strip():
             continue
         metadata = getattr(hit, "metadata", None) or {}
+        source = metadata.get("assistant_message_id")
+        if visible_ids is not None and source and source not in visible_ids:
+            continue
         same_session = metadata.get("session_id") == session_id
         kind = str(metadata.get("kind") or "dialogue")
         # 先验分：同会话的记忆更可信（本项目默认不跨会话，跨会话属于例外情况）；
@@ -627,6 +631,7 @@ def retrieve(
     rerank_mode: str = DEFAULT_RERANK,
     rerank_weights: tuple[float, float, float] | None = None,
     semantic_top_k: int = DEFAULT_SEMANTIC_TOP_K,
+    visible_ids: set[int] | None = None,
     keyword_provider: Callable[[], list[Candidate]] | None = None,
     semantic_provider: Callable[[], tuple[list[Candidate], list[str]]] | None = None,
 ) -> RetrievalResult:
@@ -657,7 +662,7 @@ def retrieve(
                 semantic_provider()
                 if semantic_provider is not None
                 else semantic_candidates(
-                    user_id=user_id, session_id=session_id, query=query, top_k=semantic_top_k
+                    user_id=user_id, session_id=session_id, query=query, top_k=semantic_top_k, visible_ids=visible_ids
                 )
             )
             errors.extend(semantic_errors)

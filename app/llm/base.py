@@ -116,13 +116,7 @@ class BaseLLMProvider(ABC):
         else:
             self.default_params = GenerationParams.from_dict(default_params)
 
-        # ★ 「本适配器是否参与思考强度适配」的**静态声明**（第二十七轮改）。
-        #   以前这里放的是"实测该模型是否支持思考强度"的探测结论，但那个探测已被删除
-        #   （用思考 token 数判定不可靠，且给过错误结论 —— 见 docs/dev-notes/handoff.md §27）。
-        #   现在改为：适配器自己在类上声明它能不能翻译这个参数（默认 True），
-        #   能不能被服务端接受则由**请求时的 400 自动退回**来兜底
-        #   （见 openai_compatible._post_with_effort_fallback）。
-        #   调用侧（翻译中间件 / 剧情总结）据此决定要不要请求降思考。
+        # 只声明适配器能否翻译思考强度参数。服务端拒绝时由请求层自动回退。
         self.supports_reasoning_effort: bool = True
 
         # httpx.Client 内部维护连接池，复用连接能显著降低延迟。

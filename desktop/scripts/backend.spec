@@ -11,11 +11,10 @@
 本项目是**重度动态导入**的应用（FastAPI/uvicorn/chromadb/onnxruntime 都靠运行时拼模块名），
 PyInstaller 的静态分析必然漏。这里的做法是：
   · 依赖包自己的 hook（PyInstaller 自带 + hooks-contrib）先兜一遍；
-  · 对已知会漏的包显式 `collect_all` / `collect_submodules`；
+  · 对已知会漏的包显式 `collect_all`；
   · **前端 `web/` 目录必须带进去** —— `app/main.py` 用
     `Path(__file__).parents[1] / "web"` 找它，漏了就会"服务起来了但 /console 是 404"。
-  · 本地 ONNX 嵌入模型（约 90MB）默认**不打进去**（见 build_backend.ps1 的 -IncludeModel），
-    因为 ChromaDB 首次使用时自己能下载并缓存到我们指定的 userData 目录。
+  · 默认只带 MiniLM 的六个推理资源。-NoModel 跳过模型。
 
 构建命令（不要直接调本文件，走脚本，它会把 venv 与路径都安排好）：
     pwsh -File desktop/scripts/build_backend.ps1
@@ -24,7 +23,7 @@ PyInstaller 的静态分析必然漏。这里的做法是：
 import os
 from pathlib import Path
 
-from PyInstaller.utils.hooks import collect_all, collect_submodules
+from PyInstaller.utils.hooks import collect_all
 
 # ----------------------------------------------------------------------
 #  路径
@@ -45,40 +44,25 @@ datas = [
     (str(WEB_DIR), "web"),
 ]
 
-# ★ 本地 ONNX 嵌入模型（约 90MB）：**默认随包带**。
-#   为什么要带：ChromaDB 的模型缓存路径是**写死的** `~/.cache/chroma/...`，
-#   改不了（见 desktop/backend_entry.py 的说明）。不带的话，用户第一次用到长期记忆时
-#   必须联网下载 90MB —— 对一个"双击即用"的桌面软件不合适。
-#   带上是这个形状：`model-cache/chroma/onnx_models/all-MiniLM-L6-v2`，
-#   后端首启时把它"安装"到 ChromaDB 认的那个位置（已存在则跳过）。
-_bundle_model_dir = os.environ.get("HNE_BUNDLE_MODEL_DIR")  # noqa: F821 - spec 运行在 PyInstaller 的命名空间里
-if not _bundle_model_dir:
-    raise SystemExit(
-        "[spec] 错误：没有设置 HNE_BUNDLE_MODEL_DIR。\n"
-        "        请通过 desktop/scripts/build_backend.ps1 构建（它会把模型缓存暂存好并设置该变量）；\n"
-        "        要显式构建一个不带模型的产物，请用 -NoModel。"
-    )
+# 只收集推理所需文件，避免把用户缓存中的其它模型、下载归档和日志带入包中。
+model_dir = os.environ.get("HNE_BUNDLE_MODEL_DIR")
+if model_dir:
+    for filename in (
+        "model.onnx", "config.json", "special_tokens_map.json",
+        "tokenizer.json", "tokenizer_config.json", "vocab.txt",
+    ):
+        src = Path(model_dir) / filename
+        if not src.is_file():
+            raise SystemExit(f"模型文件缺失：{src}")
+        datas.append((str(src), "model-cache/chroma/onnx_models/all-MiniLM-L6-v2/onnx"))
 
-_model_src = Path(_bundle_model_dir) / "onnx_models"
-if not _model_src.is_dir():
-    raise SystemExit(f"[spec] 错误：{_model_src} 不存在，无法把模型打进产物")
-
-datas.append((str(_model_src), "model-cache/chroma/onnx_models"))
-_model_mb = sum(f.stat().st_size for f in _model_src.rglob("*") if f.is_file()) / (1024 * 1024)
-print(f"[spec] 已加入本地 ONNX 模型：{_model_src}（{_model_mb:.1f} MB）")
 binaries = []
 hiddenimports = []
 
-# 这些包的数据文件/二进制是运行期真正要读的（迁移脚本、模型配置、DLL 等），
-# 静态分析看不见它们。★ 用 collect_all 一次拿齐三类，并**累加**到上面三个列表
-# （第一版这里每次循环都从 globals() 里重新取，等于把上面收集到的覆盖掉了）。
-#
-# ★ 还要把"确定用不到、而且故意排除掉"的子树从 hidden 里剔出去：
-#   `collect_all(onnxruntime)` 会把 `onnxruntime.transformers.*`（模型转换工具，
-#   依赖 `onnx` 包，我们只做推理）也列进来，于是日志里刷几十条
-#   `ERROR: Hidden import 'onnxruntime.transformers.xxx' not found`。
-#   它不是失败，但会把真正的告警淹掉 —— 日志一旦不可读，告警就等于没有。
+# collect_all 已包含子模块。跳过第三方测试、远端服务和模型训练工具。
 _DROP_SUBMODULE_PREFIXES = (
+    "chromadb.test",
+    "chromadb.server.fastapi",
     "onnxruntime.transformers",
     "onnxruntime.quantization",
     "onnxruntime.training",
@@ -90,14 +74,13 @@ def _keep(module: str) -> bool:
 
 
 for _package in ("chromadb", "onnxruntime", "tokenizers"):
-    try:
-        _datas, _binaries, _hidden = collect_all(_package)
-        datas += _datas
-        binaries += _binaries
-        hiddenimports += [m for m in _hidden if _keep(m)]
-        print(f"[spec] collect_all({_package})：datas={len(_datas)} binaries={len(_binaries)} hidden={len(_hidden)}")
-    except Exception as _exc:  # noqa: BLE001 - 收集失败必须说清是哪个包
-        print(f"[spec] 警告：collect_all({_package}) 失败：{_exc}")
+    _datas, _binaries, _hidden = collect_all(
+        _package, include_py_files=False, filter_submodules=_keep,
+        exclude_datas=["**/test/**", "**/tests/**"],
+    )
+    datas += _datas
+    binaries += _binaries
+    hiddenimports += _hidden
 
 # ----------------------------------------------------------------------
 #  收集：隐藏导入（运行期动态拼出来、静态分析必然漏的）
@@ -144,13 +127,6 @@ hiddenimports += [
     "multipart",
     "python_multipart",
 ]
-
-# 把 chromadb / onnxruntime 的**子模块**也扫进来（它们内部还有动态导入）
-for _package in ("chromadb", "onnxruntime"):
-    try:
-        hiddenimports += [m for m in collect_submodules(_package) if _keep(m)]
-    except Exception as _exc:  # noqa: BLE001
-        print(f"[spec] 警告：collect_submodules({_package}) 失败：{_exc}")
 
 # ----------------------------------------------------------------------
 #  排除：明确不需要的大件（能显著缩小体积）

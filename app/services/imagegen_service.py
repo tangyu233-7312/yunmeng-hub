@@ -487,7 +487,3 @@ def remove_files(images: list[dict[str, Any]] | None) -> int:
         except OSError:
             continue
     return removed
-
-
-def remove_message_images(message: Message | None) -> int:
-    return remove_files(load_images(message))

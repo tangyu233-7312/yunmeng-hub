@@ -18,10 +18,11 @@
    所有挂在 root 上的委托监听器必须用**当前批次**的信号绑定，
    且"只绑一次"的守卫要用同一个信号判断死活 ——
    用调用方传进来的旧信号会导致监听器一诞生就是死的
-   （见 docs/pitfalls.md 第 22 条，cards.js 上真实发生过）。
+   （见 docs/pitfalls.md，cards.js 上真实发生过）。
    ============================================================ */
 
 import { api } from 'hne/api';
+import { icon } from 'hne/folio';
 import {
   $,
   $$,
@@ -30,6 +31,7 @@ import {
   confirmDialog,
   emptyState,
   esc,
+  fmtDate,
   freshViewSignal,
   modal,
   mount,
@@ -54,7 +56,7 @@ let openDetail = null;
  *   这里改成"谁重画谁换控件"：每次重画某个视图前先 abort 掉上一次的监听器，
  *   画完再绑新的。旧控制器一 abort，旧监听器立刻失效 —— 既不会叠加，也不会漏绑。
  *
- *   （同类事故见 docs/pitfalls.md 第 22 条：监听器被绑在已 abort 的信号上。）
+ *   （同类事故见 docs/pitfalls.md：监听器被绑在已 abort 的信号上。）
  */
 let listController = null;
 let detailController = null;
@@ -118,16 +120,16 @@ async function renderList(root, signal) {
       (p) => `
       <div class="cc" data-id="${p.id}">
         <div class="cc-top">
-          <div class="cc-avatar" style="background:var(--brand-soft);color:var(--brand)">🧩</div>
+          <div class="cc-avatar" style="background:var(--brand-soft);color:var(--brand)">${icon('presets', 24)}</div>
           <div class="cc-headline">
-            <div class="cc-name" title="${esc(p.name)}">${esc(p.name)}${
-              p.is_active ? ' <span class="badge ok">全局默认</span>' : ''
-            }${p.is_builtin ? ' <span class="badge info">内置·永远生效</span>' : ''}</div>
-            <div class="cc-desc">${esc(p.description || '（没有说明）')}</div>
+            <div class="cc-name" title="${esc(p.name)}">${esc(p.name)}</div>
+            <div class="cc-desc">${esc(p.is_builtin ? (p.description || '').replaceAll('**', '') : p.description || '（没有说明）')}</div>
           </div>
         </div>
         <div class="cc-body">
           <div class="mb8">
+            ${p.is_active ? '<span class="badge ok">全局默认</span>' : ''}
+            ${p.is_builtin ? '<span class="badge info">内置守卫规则</span>' : ''}
             <span class="badge neutral">${p.block_count} 块</span>
             <span class="badge ${p.enabled_block_count ? 'ok' : 'warn'}">启用 ${p.enabled_block_count}</span>
             ${
@@ -146,7 +148,7 @@ async function renderList(root, signal) {
           <button class="btn sm sec" data-act="rename">改名</button>
           <button class="btn sm sec" data-act="del" style="color:var(--danger)">删除</button>
           <span class="spacer"></span>
-          <span class="faint small">${esc((p.updated_at || '').slice(0, 16).replace('T', ' '))}</span>
+          <span class="faint small">${esc(fmtDate(p.updated_at))}</span>
         </div>
       </div>`,
     )
@@ -158,11 +160,7 @@ async function renderList(root, signal) {
     <div class="page-head">
       <div>
         <h1>提示词预设</h1>
-        <div class="sub">
-          预设规范<strong>模型该怎么表现</strong>（规则、破甲、输出格式）。
-          与角色卡（这是谁）、世界书（世界有什么）相互独立 ——
-          同一张卡配不同预设，模型的听话程度可以完全不同。
-        </div>
+        <div class="sub">设置模型的写作规则、回复格式和采样参数。</div>
       </div>
       <div class="page-actions">
         <button class="btn sec" id="btn-restore-builtin" title="把「内置守卫规则」恢复成出厂内容（删掉之后也能用它找回来）">
@@ -174,25 +172,18 @@ async function renderList(root, signal) {
       </div>
     </div>
 
-    <div class="alert info">
-      <strong>怎么用：</strong>先在「叙事会话 → 设置」里把某个会话绑到这套预设，
-      或者把它设为<strong>全局默认</strong>（所有没单独绑定的会话都用它）。
-      绑定之后，块里的规则会按顺序进入提示词；
-      标了「深度注入」的块会<strong>插进最近几条对话之前</strong> —— 破甲类写法通常靠这一步生效。
-    </div>
-
-    <div class="alert info">
-      <strong>内置守卫规则（身份认知 / 剧情不跑偏 / 输出长度）：</strong>
-      它<strong>永远追加在你绑定的预设之后</strong>（越靠后的指令权重越高），
-      所以一个预设都不绑时它也照样生效。它和普通预设一样能改正文、禁用块、甚至删掉；
-      删掉之后就不再生效（系统不会偷偷重建），随时点右上角「还原内置规则」找回来。
-    </div>
+    <details class="guide">
+      <summary>预设如何生效？</summary>
+      <p>新建会话时可以选一套预设，之后也能在会话设置里更换。未单独绑定的会话跟随全局默认。</p>
+      <p>启用的规则按顺序加入提示词。「深度注入」会把规则插入最近几条对话之前。</p>
+      <p>内置守卫规则追加在所选预设之后，单独管理角色身份、剧情和长度。即使没有绑定预设，也会应用已启用的守卫规则。删除后可用「还原内置规则」恢复。</p>
+    </details>
 
     ${
       items.length
         ? `<div class="grid cards" data-view="presets">${cards}</div>`
         : emptyState(
-            '🧩',
+            icon('presets',34),
             '还没有提示词预设',
             '点右上角「导入酒馆预设 JSON」把你现成的预设搬进来，或者「新建预设」从系统内置装配开始改。',
           )

@@ -464,8 +464,10 @@ def test_list_sessions_counts_only_branch_groups_on_the_current_page(
     assert len(branch_count_queries) == 1
     statement, parameters = branch_count_queries[0]
     assert "IN" in statement
-    assert int(old_main["id"]) not in parameters
-    assert int(main["id"]) in parameters
+    # 只在 IN 的参数里检查分组；用户 ID 完全可能恰好等于旧分组 ID。
+    values = list(parameters.values()) if isinstance(parameters, dict) else list(parameters)
+    assert values[0] == user["id"]
+    assert values[1:] == [main["id"]]
 
 
 def test_list_sessions_can_filter_archived(client: TestClient, user: dict) -> None:

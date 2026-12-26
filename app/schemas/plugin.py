@@ -102,6 +102,16 @@ class PluginOut(BaseModel):
     api_key_decryptable: bool = True
 
 
+class PluginThemeChoice(BaseModel):
+    """阅读设置只需要配色摘要，样式正文由 theme.css 单独提供。"""
+
+    id: int
+    name: str
+    enabled: bool
+    palette: bool
+    colors: list[str]
+
+
 class PluginCatalogItem(BaseModel):
     """内置示例目录里的一条（灵感来自 SillyTavern 的内置扩展，但只包含声明式能做的）。"""
 

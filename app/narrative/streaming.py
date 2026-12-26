@@ -83,13 +83,7 @@ def is_generating(session_id: int) -> bool:
     """这个会话此刻是否正在生成（界面据此显示"AI 正在写…"；也用于并发守卫）。"""
     with _GUARD:
         rs = _RUNNING.get(session_id)
-    return rs is not None and not rs.finished.is_set()
-
-
-def running_count() -> int:
-    """当前进程里正在生成的条数（供测试与排查用）。"""
-    with _GUARD:
-        return sum(1 for rs in _RUNNING.values() if not rs.finished.is_set())
+    return rs is not None and rs.label != "更新存档" and not rs.finished.is_set()
 
 
 def register(session_id: int, label: str) -> RunningGeneration:
@@ -104,7 +98,8 @@ def register(session_id: int, label: str) -> RunningGeneration:
         existing = _RUNNING.get(session_id)
         if existing is not None and not existing.finished.is_set():
             raise ConflictError(
-                "这条世界线还在写上一轮的回复，等它写完再发下一条吧",
+                "这条世界线正在更新存档，请稍后再试" if existing.label == "更新存档"
+                else "这条世界线还在写上一轮的回复，等它写完再操作吧",
                 detail={
                     "session_id": session_id,
                     "generating": True,

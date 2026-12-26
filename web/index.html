@@ -11,6 +11,7 @@
   <link rel="icon" href="/console/img/logo-64.png?v=__WEB_VERSION__" />
   <link rel="apple-touch-icon" href="/console/img/logo-256.png?v=__WEB_VERSION__" />
   <link rel="stylesheet" href="/console/css/styles.css?v=__WEB_VERSION__" />
+  <link rel="stylesheet" href="/console/css/edition.css?v=__WEB_VERSION__" />
 
   <!--
     ==================== 导入映射（必须放在所有 module 之前）====================
@@ -34,7 +35,9 @@
       "imports": {
         "hne/app": "/console/js/app.js?v=__WEB_VERSION__",
         "hne/api": "/console/js/api.js?v=__WEB_VERSION__",
+        "hne/folio": "/console/js/folio.js?v=__WEB_VERSION__",
         "hne/ui": "/console/js/ui.js?v=__WEB_VERSION__",
+        "hne/chat-tools": "/console/js/chat-tools.js?v=__WEB_VERSION__",
         "hne/stream-buffer": "/console/js/stream-buffer.js?v=__WEB_VERSION__",
         "hne/diagnostics": "/console/js/diagnostics.js?v=__WEB_VERSION__",
         "hne/about": "/console/js/about.js?v=__WEB_VERSION__",
@@ -50,7 +53,7 @@
     }
   </script>
 </head>
-<body data-web-version="__WEB_VERSION__">
+<body data-web-version="__WEB_VERSION__" data-db-clock="__DB_CLOCK__">
   <!--
     ==================== 页面结构说明 ====================
     这是一个单页应用（SPA），所有界面都由 JS 动态渲染进 #view。
@@ -70,19 +73,14 @@
   -->
 
   <header class="topbar" id="topbar" hidden>
-    <div class="brand">
-      <img
-        class="brand-logo"
-        src="/console/img/logo-64.png?v=__WEB_VERSION__"
-        alt="云梦枢"
-        width="30"
-        height="30"
-      />
+    <button type="button" class="brand" id="btn-home" aria-label="云梦枢，返回故事首页" title="返回故事首页">
+      <img class="brand-logo" src="/console/img/logo-64.png?v=__WEB_VERSION__" alt="" width="36" height="36" />
       <span class="brand-text">云梦枢</span>
-      <span class="brand-sub">交互式叙事引擎</span>
-    </div>
-
-    <nav class="nav" id="nav">
+    </button>
+    <button class="rail-toggle" id="rail-toggle" aria-label="主菜单" aria-controls="nav" aria-expanded="false"></button>
+    <button class="rail-toggle" id="session-toggle" aria-label="会话列表" aria-controls="chat-side" aria-expanded="false"></button>
+    <button class="rail-scrim" aria-label="收起菜单" tabindex="-1"></button>
+    <nav class="nav" id="nav" aria-label="主要功能">
       <button class="nav-item" data-route="chat">叙事会话</button>
       <button class="nav-item" data-route="providers">模型配置</button>
       <button class="nav-item" data-route="presets">提示词预设</button>
@@ -96,6 +94,7 @@
     </nav>
 
     <div class="topbar-right">
+      <button class="ghost-btn" id="btn-reading" title="外观与阅读">外观与阅读</button>
       <button class="ghost-btn" id="btn-reqlog" title="查看每一次 API 调用">请求日志</button>
       <button class="ghost-btn" id="btn-about" title="版本 / 存储方式 / 目录 / 开源地址">关于</button>
       <span class="user-chip" id="user-chip"></span>
@@ -113,19 +112,14 @@
       <button class="ghost-btn small" id="reqlog-clear">清空</button>
       <button class="ghost-btn small" id="reqlog-close">关闭</button>
     </div>
-    <!-- ★ 隐私提醒（用户确认要加）：展开的行里含**原始请求/响应体**，
-         也就是提示词、角色卡内容与对话原文。它是给自己排查用的，
-         但截图发人就会把这些一起发出去 —— 必须在此处说清，
-         而不是等用户自己意识到。 -->
     <div class="reqlog-note">
-      ⚠ 展开后可见<b>原始请求/响应体</b>，其中可能包含你的<b>对话原文与角色卡内容</b>
-      —— 请勿直接公开截图。想贴给别人排查，请用「关于 → 复制诊断信息」。
+      只显示请求路径和状态等信息，已隐藏查询参数和正文。可在「关于」中复制诊断信息。
     </div>
     <div class="reqlog-list" id="reqlog-list"></div>
   </aside>
 
   <div id="modal-root"></div>
-  <div id="toasts" class="toasts"></div>
+  <div id="toasts" class="toasts" role="status" aria-live="polite"></div>
 
   <!-- boot.js 必须排在 app.js 前面：它负责核对版本，必要时先重载 -->
   <script type="module" src="/console/js/boot.js?v=__WEB_VERSION__"></script>

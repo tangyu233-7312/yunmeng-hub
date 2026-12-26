@@ -18,7 +18,10 @@
    ============================================================ */
 
 import { api, session as authSession } from 'hne/api';
-import { StreamTextBuffer } from 'hne/stream-buffer';
+import { icon, tone, portrait } from 'hne/folio';
+import { createSessionProvider } from 'hne/providers';
+import { consumeStream, drafts, exportStory, detailPage, findMessages } from 'hne/chat-tools';
+import { StreamTextBuffer, ReasoningBuffer } from 'hne/stream-buffer';
 import {
   $,
   $$,
@@ -42,6 +45,32 @@ import {
 
 const API_PREFIX = '/api/v1';
 const streamBuffers = new WeakMap();
+const thoughts = new WeakMap();
+let navigation = 0;
+let listRevision = 0;
+let pageRequest;
+let listItems = [];
+let reloadRevision = 0;
+
+function stillHere(id, revision) {
+  return id === state.sessionId && navigation === revision && !activeSignal?.aborted;
+}
+
+function invalidateView() {
+  navigation++;
+  pageRequest?.abort();
+  clearTimeout(generatingTimer);
+  stopStreaming();
+}
+
+window.addEventListener('hne-session-end', () => {
+  invalidateView();
+  listItems = [];
+  state.detail = null;
+  state.sessionId = null;
+  state.status = 'active';
+});
+
 
 const state = {
   status: 'active',
@@ -103,10 +132,19 @@ export async function renderChat(root, ctx = {}) {
   activeSignal = fresh.signal;
   const signal = activeSignal;
 
+  signal.addEventListener('abort', invalidateView, { once: true });
+  if (ctx.home) {
+    state.sessionId = null;
+    state.detail = null;
+  }
+  if (ctx.sessionId || ctx.home) state.status = 'active';
   mount(root, shell());
+  $$('#chat-status button', root).forEach(b => b.classList.toggle('active', b.dataset.status === state.status));
   bindStatic(root, signal);
 
+  const startedAt = navigation;
   const known = await refreshSessions(root, signal);
+  if (startedAt !== navigation || signal.aborted) return;
 
   // 优先打开 URL 里指定的会话（从会话列表跳转过来时用），否则沿用上次的
   const wanted = Number(ctx.sessionId || state.sessionId || 0);
@@ -137,33 +175,57 @@ export async function renderChat(root, ctx = {}) {
  *   `known` 为 null（列表没取到 / 请求被 abort）时同样不下结论。
  */
 function sessionIsGone(known, id) {
-  if (!known || !id) return false;
+  if (!known || !id || state.detail?.branch?.lines?.length > 1) return false;
   const listMatchesFilter =
     !state.detail || state.detail.id !== id || state.detail.status === state.status;
   return listMatchesFilter && !known.has(id);
 }
 
+function welcome(root, recent) {
+  const main = $('#chat-main', root);
+  if (!main || state.sessionId) return;
+  const resume = recent && state.status === 'active';
+  main.innerHTML = `
+    <div class="story-home">
+      <div class="story-cover" aria-hidden="true"></div>
+      <div class="story-summary">
+        <div class="rubric">
+          <svg viewBox="0 0 64 16" width="64" height="16" fill="none" stroke="currentColor" aria-hidden="true">
+            <path d="M1 8h27m13 0h22M34 2l3 6-3 6-3-6Z"/><circle cx="3" cy="8" r="2"/>
+          </svg>
+          ${resume ? '最近阅读' : '叙事会话'}
+        </div>
+        <h2>${resume ? esc(recent.title) : '从这里，进入故事'}</h2>
+        ${resume ? `<div class="story-byline">${esc(recent.character_card?.name || '纯聊天')}<i></i>${recent.round_count ?? 0} 轮</div>` : ''}
+        <p>${resume ? esc(recent.last_message_preview || '从上次停下的地方继续。') : '挑选一个角色，写下你的第一句对白。'}</p>
+        <div class="story-foot">
+          <button class="btn" data-act="${resume ? 'resume' : 'new-story'}" data-id="${resume ? recent.id : ''}">
+            ${resume ? '继续阅读' : '新建会话'}${icon('arrow', 19)}
+          </button>
+          ${resume ? '' : `<button class="btn sec" data-act="new-pure">纯聊天</button>`}
+        </div>
+      </div>
+      <div class="shortcuts">
+        <button data-jump="cards">${icon('cards', 21)}角色卡</button>
+        <button data-jump="books">${icon('books', 21)}世界书</button>
+        <button data-jump="providers">${icon('providers', 21)}模型配置</button>
+      </div>
+    </div>`;
+}
+
 function shell() {
   return `
-  <div class="page-head">
-    <div>
-      <h1>叙事会话</h1>
-      <div class="sub">
-        选一张角色卡开始一段故事。助手回复是<strong>流式</strong>生成的 ——
-        文字会逐字出现，而不是等全部生成完再一次性显示。
-      </div>
-    </div>
-    <div class="page-actions">
-      <!-- ★ 纯聊天（无角色）：不掺人设、不注入预设与状态协议，走「通用助手」提示词。
-           它的第二个用途是当**异构适配层的验收台** —— 换 API / 协议 / 流式开关后
-           发一句就能看出这套配置到底通不通、参数有没有生效。 -->
-      <button class="btn sec" id="btn-pure-chat" title="不选角色卡，直接和模型聊天（也用来验证 API 是否正常）">+ 纯聊天</button>
-      <button class="btn" id="btn-new-session">+ 新建会话</button>
-    </div>
-  </div>
-
   <div class="chat-layout" id="chat-layout">
-    <aside class="chat-side panel">
+    <aside class="chat-side panel" id="chat-side" aria-label="会话列表">
+      <div class="shelf-title">
+        <h1>叙事会话</h1>
+        <button class="btn link mobile-close" id="shelf-close" aria-label="收起会话列表">${icon('cross', 21)}</button>
+      </div>
+      <div class="shelf-create">
+        <button class="btn" id="btn-new-session">${icon('plus')}新建会话</button>
+        <button class="btn sec" id="btn-pure-chat" title="不使用角色卡，直接和模型聊天">${icon('chat',16)}纯聊天</button>
+      </div>
+      <label class="shelf-search">${icon('search')}<input type="search" id="session-search" maxlength="100" placeholder="搜索会话标题" aria-label="搜索会话标题" /><kbd>Ctrl K</kbd></label>
       <div class="segmented" id="chat-status">
         <button data-status="active" class="active">进行中</button>
         <button data-status="archived">已归档</button>
@@ -180,7 +242,7 @@ function shell() {
       <div class="side-util" id="side-vn" hidden>
         <div class="side-util-label">显示选项</div>
         <div class="side-util-row">
-          <span>🎭 立绘舞台</span>
+          <span>立绘舞台</span>
           <label class="switch" title="默认是否显示立绘/背景舞台；单个会话里用顶栏的 🎭 舞台 按钮临时覆盖">
             <input type="checkbox" id="vn-stage-default" checked />
             <span class="track"></span>
@@ -205,7 +267,7 @@ function shell() {
       <div class="side-util" id="side-state" hidden>
         <div class="side-util-label">界面</div>
         <div class="side-util-row">
-          <span>📊 内置状态栏</span>
+          <span>内置状态栏</span>
           <label class="switch" title="系统自带的「状态栏」卡片（剧情/场景/好感等）。关掉只影响显示，卡里自己的 HTML 状态栏照常渲染">
             <input type="checkbox" id="state-bar-default" checked />
             <span class="track"></span>
@@ -217,11 +279,7 @@ function shell() {
     </aside>
 
     <section class="chat-main panel" id="chat-main">
-      <div class="empty" style="padding:60px">
-        <div class="big">💬</div>
-        <div><strong>还没有打开任何会话</strong></div>
-        <div class="small mt8">从左边选一个，或者点右上角「+ 新建会话」。</div>
-      </div>
+      <div class="empty" data-start>正在打开书架…</div>
     </section>
 
     <!--
@@ -253,7 +311,7 @@ function bindStatic(root, signal) {
        当前会话单独设过（顶栏「🎭 舞台」点过）就以那个为准。
        2026-10-13 用户反馈"图中按钮失效了，点不了" —— 真因就是**只写了默认值**：
        点这一下时渲染读到的还是那个按会话存的键，于是开关立刻弹回原位、
-       舞台纹丝不动（真实浏览器 + 真实鼠标事件复现，见 handoff-quick.md §26.19）。
+       舞台纹丝不动。
      ★ 修法：点这个开关时**顺带清掉本会话的单独设置**（正是提示里承诺的
        "跟回默认"），所以这一次点击一定看得见效果；"默认"本身的作用一点没少。
        刻意选"清掉"而不是"同时写两份"：后者会让"这个会话我单独调过"这个状态
@@ -328,19 +386,66 @@ function bindStatic(root, signal) {
     { signal },
   );
 
+  let searchTimer;
+  $('#session-search', root).addEventListener('input', () => {
+    clearTimeout(searchTimer);
+    listRevision++;
+    searchTimer = setTimeout(() => refreshSessions(root, signal), 180);
+  }, { signal });
+  signal.addEventListener('abort', () => clearTimeout(searchTimer), { once: true });
+
+  const closeDrawer = () => window.dispatchEvent(new Event('hne-close-drawer'));
+  $('#shelf-close', root).addEventListener('click', closeDrawer, { signal });
+  const closeActions = () => {
+    const opened = $('.si-more[aria-expanded=true]', root);
+    if (opened) {
+      opened.setAttribute('aria-expanded', 'false');
+      opened.nextElementSibling.hidden = true;
+    }
+  };
+  document.addEventListener('click', e => {
+    if (!e.target.closest('.si-more')) closeActions();
+  }, { signal });
+  document.addEventListener('keydown', e => {
+    if (e.defaultPrevented || e.isComposing || $('#modal-root .modal-mask')) return;
+    if (e.key === 'Escape') {
+      const open = $('.si-more[aria-expanded=true]', root);
+      if (open) { e.preventDefault(); closeActions(); open.focus(); }
+      else if ($('#session-search', root) === e.target && e.target.value) {
+        e.preventDefault();
+        e.target.value = '';
+        clearTimeout(searchTimer);
+        refreshSessions(root, signal);
+      }
+    }
+  }, { capture: true, signal });
+
   // ---------------- 会话列表的委托监听器 ----------------
   $('#session-list', root).addEventListener(
     'click',
     async (e) => {
+      if (e.target.closest('[data-more-sessions]')) return refreshSessions(root, signal, true);
       const item = e.target.closest('.session-item');
       if (!item) return;
       const id = Number(item.dataset.id);
       if (!id) return;
 
+      const more = e.target.closest('.si-more');
+      if (more) {
+        const show = more.getAttribute('aria-expanded') !== 'true';
+        closeActions();
+        if (show) {
+          more.nextElementSibling.hidden = false;
+          more.setAttribute('aria-expanded', 'true');
+          item.scrollIntoView({ block: 'nearest' });
+        }
+        return;
+      }
       if (e.target.closest('[data-act="rename"]')) return renameSession(root, id, signal);
       if (e.target.closest('[data-act="archive"]')) return toggleArchive(root, id, signal);
       if (e.target.closest('[data-act="delete"]')) return deleteSession(root, id, signal);
 
+      closeDrawer();
       await openSession(root, id, signal);
     },
     { signal },
@@ -354,12 +459,27 @@ function bindStatic(root, signal) {
       if (!btn) return;
       const act = btn.dataset.act;
 
+      if (act === 'resume') return openSession(root, Number(btn.dataset.id), signal);
+      if (act === 'new-pure') return $('#btn-pure-chat', root).click();
+      if (act === 'new-story') return $('#btn-new-session', root).click();
+      if (act === 'reading') return $('#btn-reading').click();
+      if (act === 'focus') {
+        document.body.classList.toggle('reading-only');
+        btn.setAttribute('aria-pressed', String(document.body.classList.contains('reading-only')));
+        return;
+      }
+      if (act === 'earlier') return loadEarlier(root, btn);
+      if (act === 'find') return findMessages(state.detail, signal);
+      if (act === 'export-story') return exportDialog(signal);
+      if (act === 'connect') return connectModel(root, signal);
       if (act === 'send') return sendMessage(root, signal);
-      if (act === 'stop') return stopStreaming();
+      if (act === 'stop') return streamController?.abort();
       if (act === 'refresh') {
+        const revision = navigation;
         // ★ 刷新按钮面对的是"内存里记着的会话 id"，它可能已经被删掉了。
         //   先用列表确认再请求 —— 否则会白打一次注定 404 的请求（控制台留红字）。
         const known = await refreshSessions(root, signal);
+        if (revision !== navigation || signal.aborted) return;
         if (sessionIsGone(known, state.sessionId)) {
           state.sessionId = null;
           state.detail = null;
@@ -420,8 +540,7 @@ function bindStatic(root, signal) {
       if (act === 'regen') return regenerateMessage(root, signal, msgOf(btn));
       if (act === 'edit-state') return openStateEditor(root);
       if (act === 'toggle-state') {
-        // ★ 纯 DOM 展开/收起：**绝不重渲染**（重渲染会 abort 当前 view signal，
-        //   把用户正在看的东西打断 —— 这是本项目的已知坑，见 docs/handoff-quick.md §7）
+        // 就地切换详情，重绘整个视图会中止当前请求。
         const bar = root.querySelector('#state-bar');
         const detail = bar?.querySelector('.state-bar-detail');
         if (detail) {
@@ -464,7 +583,7 @@ function bindStatic(root, signal) {
     'keydown',
     (e) => {
       if (e.target.id !== 'composer-input') return;
-      if (e.key === 'Enter' && !e.shiftKey) {
+      if (!e.isComposing && e.key === 'Enter' && !e.shiftKey) {
         e.preventDefault();
         sendMessage(root, signal);
       }
@@ -477,8 +596,10 @@ function bindStatic(root, signal) {
     'input',
     (e) => {
       if (e.target.id !== 'composer-input') return;
+      sizeComposer(e.target);
+      drafts.write(e.target.dataset.draftKey, e.target.value);
       const btn = $('#btn-send', root);
-      if (btn) btn.disabled = !e.target.value.trim() || state.streaming;
+      if (btn) btn.disabled = state.streaming || (btn.dataset.act === 'send' && !e.target.value.trim());
     },
     { signal },
   );
@@ -510,11 +631,9 @@ const SIDE_W_MAX = 560;
 const SIDE_H_MIN = 320;
 //: 拖到窗口底部时留的一点余量（看着不顶死）；真正的高度上限按**实测**算，
 //: 不再用固定的 innerHeight - 150（那样在小窗口里拖到底也还是拖不动）
-const SIDE_H_BOTTOM_GAP = 28;
-//: 默认高度占"实测可用高度"的比例。
-//  ★ 为什么不直接给满：给满的话"往下拖"永远没有空间 —— 用户会以为拖不动。
-//    留一点余量，往下拖立刻有反应，往上拖也能缩。
-const SIDE_H_DEFAULT_RATIO = 0.9;
+const SIDE_H_BOTTOM_GAP = 0;
+// 默认铺满阅读区。仍允许通过手柄向上收起并记忆用户自定的高度。
+const SIDE_H_DEFAULT_RATIO = 1;
 
 /**
  * 对话区顶部到窗口底部的**实测**可用高度。
@@ -590,9 +709,6 @@ function initChatResize(root, signal) {
   // 用它当下限会硬逼出滚动条；取小值之后"能拖到的范围"永远在视口之内。
   const minHeight = () => Math.min(SIDE_H_MIN, maxHeight());
 
-  // ★ 拖动计算抽成纯函数并导出（见文件末尾的 window.__hneChatResize）：
-  //   "往后拖不动"这类问题靠肉眼看代码很难判定，有了它就能在浏览器控制台/探针里
-  //   直接喂一组 (起点, 位移) 断言结果 —— 不用真的去抓右下角那个小三角。
   function chatSizeOnDrag(start, ev) {
     return {
       w: clamp(Math.round(start.w + (ev.clientX - start.x)), SIDE_W_MIN, SIDE_W_MAX),
@@ -694,8 +810,8 @@ function initChatResize(root, signal) {
   window.addEventListener(
     'resize',
     () => {
-      const side = layout.querySelector('.chat-side');
-      const w = side ? side.getBoundingClientRect().width : SIDE_W_MIN;
+      // 抽屉收起或窗口很窄时，实际宽度不是用户拖动设定的宽度。
+      const w = parseFloat(layout.style.getPropertyValue('--chat-side-w')) || 312;
       if (!layout.dataset.height) {
         // 默认高度必须跟着窗口走，否则拉大窗口后底下会空一大条
         applyChatSize(root, w, null);
@@ -714,54 +830,51 @@ function initChatResize(root, signal) {
     },
     { signal },
   );
-
-  // ★ 测试钩子：把"拖动怎么算"暴露出来，供浏览器探针/控制台直接断言。
-  //   为什么需要它：手柄的命中区域、指针捕获这些在无头浏览器里很难稳定复现，
-  //   而"往后拖不动"这类 bug 恰恰出在**算式**上（上限算错就等于拖不动）。
-  //   只读、不做任何副作用，所以留在生产代码里也无害。
-  window.__hneChatResize = {
-    available: () => chatAvailableHeight(layout),
-    defaultHeight: () => chatDefaultHeight(layout),
-    max: () => maxHeight(),
-    limits: { wMin: SIDE_W_MIN, wMax: SIDE_W_MAX, hMin: SIDE_H_MIN, bottomGap: SIDE_H_BOTTOM_GAP },
-    compute: (start, ev) => chatSizeOnDrag(start, ev),
-    handleRect: () => {
-      const r = handle.getBoundingClientRect();
-      return { x: r.x, y: r.y, w: r.width, h: r.height, bottom: r.bottom };
-    },
-  };
 }
 
 /* ==================================================================
    会话列表
    ================================================================== */
-async function refreshSessions(root, signal) {
+async function refreshSessions(root, signal = activeSignal, append = false) {
   const box = $('#session-list', root);
-  if (!box) return null;
-
+  if (!box || signal?.aborted) return null;
+  const rev = ++listRevision;
+  const q = $('#session-search', root)?.value.trim() || '';
   let page;
   try {
-    page = await api.get('/narrative/sessions', { status: state.status, limit: 50 });
+    page = await api.get('/narrative/sessions', {
+      status: state.status, q, limit: 50, offset: append ? listItems.length : 0,
+    }, { signal });
   } catch (err) {
-    box.innerHTML = `<div class="alert danger" style="margin:10px">${esc(err.toDisplay())}</div>`;
+    if (signal?.aborted || rev !== listRevision) return null;
+    if (append) toastErr(err.toDisplay());
+    else box.innerHTML = `<div class="alert danger" style="margin:10px">${esc(err.toDisplay())}</div>`;
     return null;
   }
-  if (signal?.aborted) return null;
-
-  if (!page.items.length) {
+  if (signal?.aborted || rev !== listRevision) return null;
+  listItems = append
+    ? [...new Map([...listItems, ...page.items].map(item => [item.id, item])).values()]
+    : page.items;
+  if (!append && !q && !state.sessionId) welcome(root, listItems[0]);
+  if (!listItems.length && q) {
+    box.innerHTML = '<div class="empty">没有匹配的会话</div>';
+    return null;
+  }
+  if (!listItems.length) {
     box.innerHTML = `<div class="empty" style="padding:26px">
-      <div class="big">📭</div>
+      ${icon('books', 25)}
       <div class="small">${state.status === 'archived' ? '没有已归档的会话' : '还没有会话'}</div>
     </div>`;
     return new Set();
   }
 
-  box.innerHTML = page.items
+  box.innerHTML = listItems
     .map(
       (s) => `
-      <div class="session-item ${s.id === state.sessionId ? 'active' : ''}" data-id="${s.id}">
+      <div class="session-item ${s.id === state.sessionId ? 'active' : ''}" data-id="${s.id}" data-tone="${tone(s.character_card?.name || s.title)}">
+        <button type="button" class="si-open" aria-label="打开会话 ${esc(s.title)}"></button>
         <div class="si-top">
-          <span class="si-avatar">${esc((s.character_card?.name || '?')[0] || '?')}</span>
+          <span class="si-avatar">${portrait(s.character_card, esc)}</span>
           <span class="si-title" title="${esc(s.title)}">${esc(s.title)}</span>
         </div>
         <div class="si-preview">${
@@ -783,30 +896,36 @@ async function refreshSessions(root, signal) {
           <span>·</span>
           <span>${esc(s.model_name || '未配置模型')}</span>
           <span class="spacer"></span>
-          <span class="faint">${esc(fmtRelative(s.last_active_at || s.created_at))}</span>
+          <span class="faint">${esc(fmtRelative(s.last_active_at || s.created_at, !!s.last_active_at))}</span>
         </div>
         ${s.warnings?.length ? `<div class="si-warn" title="${esc(s.warnings.join('；'))}">⚠ ${esc(s.warnings[0])}</div>` : ''}
-        <div class="si-actions">
-          <button class="btn link small" data-act="rename">改名</button>
-          <button class="btn link small" data-act="archive">${s.status === 'archived' ? '恢复' : '归档'}</button>
-          <button class="btn link small danger-link" data-act="delete">删除</button>
+        <button class="si-more" data-act="more" aria-expanded="false" aria-label="管理会话 ${esc(s.title)}" title="会话操作">${icon('more', 19)}</button>
+        <div class="si-actions" hidden>
+          <button class="btn link small" data-act="rename">${icon("edit",14)}改名</button>
+          <button class="btn link small" data-act="archive">${icon("archive",14)}${s.status === 'archived' ? '恢复' : '归档'}</button>
+          <button class="btn link small danger-link" data-act="delete">${icon("remove",14)}删除</button>
         </div>
       </div>`,
     )
     .join('');
-  return new Set(page.items.map((s) => s.id));
+  if (listItems.length < page.total) {
+    box.insertAdjacentHTML('beforeend', `<button class="btn sec sm" data-more-sessions>加载更多（${listItems.length} / ${page.total}）</button>`);
+  }
+  // 分页、标题过滤和分支折叠都可能导致会话不在当前列表。
+  return q || listItems.length < page.total || listItems.some(s => s.branch_line_count > 1)
+    ? null : new Set(listItems.map((s) => s.id));
 }
 
 /* ==================================================================
    打开一个会话
    ================================================================== */
 async function openSession(root, id, signal) {
-  if (!id) return;
-  // ★ 切会话时断开上一条流的接收（服务端会中止并**保留已经写出来的部分**）：
-  //   旧代码在这里掐掉生成却没保住已生成的内容，于是"切走再回来"
-  //   只剩用户那句话孤零零摆着 —— 正是用户 2026-10-13 反馈的故障。
-  stopStreaming();
-
+  if (!id || signal?.aborted) return;
+  window.dispatchEvent(new Event('hne-close-drawer'));
+  invalidateView();
+  const revision = navigation;
+  pageRequest = new AbortController();
+  state.detail = null;
   state.sessionId = id;
   // 换会话时重置"稍后"状态：横幅该出现就出现（它是会话级设置决定的）
   state.summaryDismissed = false;
@@ -815,9 +934,9 @@ async function openSession(root, id, signal) {
 
   let detail;
   try {
-    detail = await api.get(`/narrative/sessions/${id}`);
+    detail = await detailPage(id, pageRequest.signal);
   } catch (err) {
-    if (signal?.aborted) return;
+    if (!stillHere(id, revision)) return;
     // ★ 会话已经不存在了（用户删了它，或删角色卡时勾了「连同对话记录」）。
     //   以前这里直接把 "会话不存在" 摊在右侧，用户既不知道是哪个会话，
     //   也不知道发生了什么 —— 而左侧列表其实是空的，两边信息互相矛盾。
@@ -832,7 +951,7 @@ async function openSession(root, id, signal) {
     main.innerHTML = `<div class="alert danger" style="margin:16px">${esc(err.toDisplay())}</div>`;
     return;
   }
-  if (signal?.aborted) return;
+  if (!stillHere(id, revision)) return;
 
   state.detail = detail;
   // ★ 换了会话：清掉上一个会话的"美化结果"与"用户选过看原文"的记录。
@@ -895,19 +1014,20 @@ function generatingHTML(detail) {
  */
 let generatingTimer = null;
 function scheduleGeneratingPoll(root, sessionId, grace = 6) {
+  const revision = navigation;
   clearTimeout(generatingTimer);
   generatingTimer = setTimeout(async () => {
     // 已经切到别的会话/世界线了：不再轮询
-    if (state.sessionId !== sessionId) return;
+    if (!stillHere(sessionId, revision) || streamController) return;
     let detail;
     try {
-      detail = await api.get(`/narrative/sessions/${sessionId}`);
+      detail = await detailPage(sessionId, pageRequest?.signal);
     } catch {
       // 网络抖动就再试一次，不打扰用户
-      scheduleGeneratingPoll(root, sessionId, grace);
+      if (stillHere(sessionId, revision)) scheduleGeneratingPoll(root, sessionId, grace);
       return;
     }
-    if (state.sessionId !== sessionId) return;
+    if (!stillHere(sessionId, revision) || streamController) return;
 
     const msgs = detail.messages || [];
     const lastIsUser = msgs.length > 0 && msgs[msgs.length - 1].role === 'user';
@@ -978,7 +1098,7 @@ function showMissingSession(root) {
 }
 
 function roleLabel(role) {
-  return { user: '我', assistant: '角色', system: '系统' }[role] || role;
+  return { user: '我', assistant: state.detail?.character_card?.name || (state.detail?.pure_chat ? '助手' : '角色'), system: '系统' }[role] || role;
 }
 
 /**
@@ -999,17 +1119,17 @@ function roleLabel(role) {
  */
 function messageActions(m, opts = {}) {
   const buttons = [
-    `<button class="btn link small" data-act="copy-msg">复制</button>`,
+    `<button class="btn link small" data-act="copy-msg">${icon('copy',14)}复制</button>`,
     // ★ 逐条翻译（第十六轮）：适用于"忘了开翻译中间件"或"只想看这一条"的用户。
     //   它与全局设置**绑定但不依赖开关** —— 点这一下就是同意花这一次调用。
     `<button class="btn link small" data-act="translate-msg" ` +
-      `title="把这一条译成翻译面板里设定的目标语言（花一次模型调用；已经有译文的不重复翻译）">🌐 翻译</button>`,
+      `title="把这一条译成翻译面板里设定的目标语言（花一次模型调用；已经有译文的不重复翻译）">${icon('translate',14)}翻译</button>`,
   ];
   if (m.role === 'user') {
-    buttons.push(`<button class="btn link small" data-act="edit-msg">编辑</button>`);
+    buttons.push(`<button class="btn link small" data-act="edit-msg">${icon('edit',14)}编辑</button>`);
     buttons.push(
       `<button class="btn link small danger-link" data-act="retract-msg" ` +
-        `title="删掉这句话以及它之后的全部内容">撤回</button>`,
+        `title="删掉这句话以及它之后的全部内容">${icon('back',14)}撤回</button>`,
     );
   } else if (m.role === 'assistant') {
     // ★ 预设美化（酒馆正则的显示层）：**默认就美化**，这个按钮只是"逐条切回原文/再美化"。
@@ -1030,7 +1150,7 @@ function messageActions(m, opts = {}) {
     }
     buttons.push(
       `<button class="btn link small" data-act="regen" ` +
-        `title="用同一句话让模型重新写一遍（会删掉这条回复之后的内容，但不会多出发言）">重新生成</button>`,
+        `title="用同一句话让模型重新写一遍（会删掉这条回复之后的内容，但不会多出发言）">${icon('refresh',14)}重新生成</button>`,
     );
     // ★ 对话分支（平行世界）：开启分支模式、还没两条线、且**这条回复前面有用户发言**。
     //   与「重新生成」的区别必须让用户一眼看懂：
@@ -1042,7 +1162,7 @@ function messageActions(m, opts = {}) {
     if (state.detail?.branch?.can_branch && opts.forkable) {
       buttons.push(
         `<button class="btn link small" data-act="fork-msg" ` +
-          `title="从这条回复分叉出另一条世界线：保留现在这条，另写一种走向（两条线各自独立，互不影响）">🌿 分支</button>`,
+          `title="从这条回复分叉出另一条世界线：保留现在这条，另写一种走向（两条线各自独立，互不影响）">${icon('branch',14)}分支</button>`,
       );
     }
   }
@@ -1137,22 +1257,70 @@ function hydrateRichMessages(root, onlyBubble) {
   }
 }
 
+async function loadEarlier(root, btn) {
+  const detail = state.detail;
+  if (!detail?.messages.length || state.streaming) return;
+  const box = $('#messages', root);
+  const first = detail.messages[0].id;
+  const restore = buttonLoading(btn, '正在加载');
+  try {
+    const page = await api.get(`/narrative/sessions/${detail.id}/messages`,
+      { before_id: first }, { signal: pageRequest?.signal });
+    if (detail !== state.detail || !box.isConnected || state.streaming) return;
+    const oldHeight = box.scrollHeight;
+    const top = box.scrollTop;
+    if (page.items.length) {
+      btn.insertAdjacentHTML('afterend', renderMessages({ messages: page.items }));
+      detail.messages.unshift(...page.items);
+    }
+    detail.messages_truncated = page.has_more;
+    restore();
+    if (page.has_more) btn.textContent = `加载更早消息（已显示 ${detail.messages.length} / ${detail.messages_total}）`;
+    else btn.remove();
+    hydrateRichMessages(root);
+    box.scrollTop = top + box.scrollHeight - oldHeight;
+  } catch (err) {
+    restore();
+    if (err.name !== 'AbortError') toastErr(err.message);
+  }
+}
+
+function exportDialog(signal) {
+  const detail = state.detail;
+  if (!detail) return;
+  const m = modal({
+    title: '导出当前世界线',
+    bodyHTML: '导出所有历史消息的阅读文本，不含思考、图片、密钥及模型配置。导出文件请妥善保管。',
+    footHTML: '<button class="btn sec" data-close>取消</button><button class="btn sec" data-format="json">JSON</button><button class="btn" data-format="md">Markdown</button>',
+  });
+  m.foot.addEventListener('click', async event => {
+    const btn = event.target.closest('[data-format]');
+    if (!btn) return;
+    const restore = buttonLoading(btn, '导出中');
+    try {
+      await exportStory(detail, btn.dataset.format, signal);
+      m.close();
+    } catch (err) {
+      if (err.name !== 'AbortError') toastErr(err.message);
+    } finally { restore(); }
+  });
+}
+
 function renderMessages(detail) {
   if (!detail.messages.length) {
     return `<div class="empty" style="padding:40px">
-      <div class="big">✨</div>
-      <div><strong>故事还没开始</strong></div>
-      <div class="small mt8">这张角色卡没有开场白，说句话让它开口吧。</div>
+      <div class="big">${icon(detail.pure_chat ? 'chat' : 'feather', 33)}</div>
+      <div><strong>${detail.pure_chat ? '开始对话' : '由你写下第一句'}</strong></div>
+      <div class="small mt8">${!detail.provider ? '先配置模型。已经输入的内容会保留，确认发送后才会发出。'
+        : detail.pure_chat ? '直接输入问题，或说说你想聊的事。' : '这个角色没有开场白，试着打个招呼。'}</div>
     </div>`;
   }
 
   const total = detail.messages.length;
   return (
     (detail.messages_truncated
-      ? `<div class="alert info" style="margin:12px 16px">
-           这里只显示了最近 ${total} / ${detail.messages_total} 条消息
-           （更早的内容仍然保存在数据库里，界面上不再展开）。
-         </div>`
+      ? `<button class="btn sec sm" style="margin:10px auto;display:block" data-act="earlier">
+           加载更早消息（已显示 ${total} / ${detail.messages_total}）</button>`
       : '') +
     // ★ 气泡里必须有 .msg-reason：推理模型流式的思考内容往这个容器里写
     //   （appendReasoning）。以前这里漏了，而 appendMessage 造的新气泡有 ——
@@ -1174,7 +1342,7 @@ function renderMessages(detail) {
         ${translationChipHTML(m)}
         ${rollsHTML(m.rolls)}
         ${imagesHTML(m.images)}
-        ${messageActions(m, { forkable: forkableAt(detail.messages, index) })}
+        ${messageActions(m, { forkable: detail.previousUser ?? forkableAt(detail.messages, index) })}
       </div>`,
       )
       .join('')
@@ -1545,6 +1713,8 @@ function branchBarHTML(detail) {
 async function forkFromMessage(root, signal, msg) {
   if (state.streaming) return;
   if (!state.sessionId || !msg?.id) return;
+  const sourceId = state.sessionId;
+  const revision = navigation;
   const b = state.detail?.branch;
   if (!b?.enabled) return;
 
@@ -1562,7 +1732,7 @@ async function forkFromMessage(root, signal, msg) {
       '· 分叉之后会花一次模型调用（让 AI 写新那条走向）。',
     confirmText: '分叉并生成另一条走向',
   });
-  if (!go) return;
+  if (!go || !stillHere(sourceId, revision)) return;
 
   const btn = root.querySelector(`.msg[data-id="${msg.id}"] [data-act="fork-msg"]`);
   const restore = btn ? buttonLoading(btn, '分叉中') : () => {};
@@ -1584,11 +1754,12 @@ async function forkFromMessage(root, signal, msg) {
     restore();
   }
   const twin = forked?.session;
-  if (!twin?.id) return;
+  if (!twin?.id || !stillHere(sourceId, revision)) return;
 
   // 切到新线（消息列表里会多出这条会话，列表也要刷新）
   await openSession(root, twin.id, signal);
   await refreshSessions(root, signal);
+  if (!stillHere(twin.id, revision + 1) || !state.detail || state.streaming) return;
 
   // ★ 在界面上先放一个空白助手气泡，再在新线上生成"另一条走向"。
   //   为什么必须自己造这个气泡：`regenerateMessage` 在不传 message 时
@@ -2037,7 +2208,7 @@ function stateBarHTML(st, schema, rawState) {
       （或 <code>initial_state</code>），或者在它关联的世界书里加一条名字以
       <code>[状态栏]</code> 开头的条目、正文里放一段 <code>&lt;state&gt;{…}&lt;/state&gt;</code> 示例。`;
     return wrap(
-      `🧭 这张角色卡没有定义状态栏格式，所以这里没有状态可显示。${toggleBtn}${hideBtn}`,
+      `这张卡没有定义状态栏格式。${toggleBtn}${hideBtn}`,
       `<div class="small muted">${howto}</div>${rawHTML}${editBtn('手动填写', '模型没输出时，也可以自己先建一份')}`,
       true,
     );
@@ -2361,13 +2532,20 @@ async function openStateEditor(root) {
   });
 }
 
-function renderChatPanel(root, detail) {
+function sizeComposer(el) {
+  el.style.height = 'auto';
+  el.style.height = Math.min(el.scrollHeight + 2, Math.max(80, window.innerHeight * 0.23)) + 'px';
+}
+
+function renderChatPanel(root, detail, previous = null) {
   const main = $('#chat-main', root);
   const pureChat = Boolean(detail.pure_chat);
   const p = detail.provider;
   // ★ 纯聊天 = 适配层验收台：把"这一轮到底怎么被调用的"摊在头上
   //   （协议 / 模型 / 流式开关 / 备用模型），换配置之后一眼能看出差别。
-  const providerLine = p
+  const providerLine = p && !pureChat
+    ? esc(p.model_name)
+    : p
     ? `${esc(p.name)} / ${esc(p.model_name)} · ${esc(PROTOCOL_LABEL[p.provider_type] || p.provider_type)} · ${
         p.stream_enabled === false ? '<b>非流式</b>' : '流式'
       }${p.fallback_provider_id ? ' · 已设备用模型' : ''}`
@@ -2376,14 +2554,22 @@ function renderChatPanel(root, detail) {
   const immersive = vnImmersive(detail);
   if (immersive) main.dataset.immersive = '1';
   else delete main.dataset.immersive;
-  main.innerHTML = `
+  const oldBox = previous?.id === detail.id ? $('#messages', root) : null;
+  const oldInput = $('#composer-input', root);
+  const focused = oldInput && document.activeElement === oldInput;
+  const selection = focused && [oldInput.selectionStart, oldInput.selectionEnd];
+  const frame = document.createElement('template');
+  frame.innerHTML = `
     <div class="chat-head">
+      <div class="chat-portrait" data-tone="${tone(detail.character_card?.name || detail.title)}">
+        ${portrait(detail.character_card, esc)}
+      </div>
       <div class="chat-head-main">
         <div class="chat-title" id="chat-title">${esc(detail.title)}</div>
         <div class="small muted" id="chat-sub">
           ${pureChat ? '<span class="badge info">纯聊天</span> 无角色' : esc(detail.character_card?.name || '（角色卡已删除）')}
           · ${providerLine}
-          · ${detail.round_count ?? 0} 轮 · 累计 ${detail.total_tokens} token
+          · ${detail.round_count ?? 0} 轮
         </div>
         <!-- ★ Token 统计：把「上一轮花了多少」摊开给用户看。
              reasoning_tokens 单独列出来，是因为推理模型可能把 88% 的输出配额
@@ -2392,8 +2578,13 @@ function renderChatPanel(root, detail) {
         <div class="small faint token-stats" id="token-stats">${tokenStatsHTML(null, detail)}</div>
       </div>
       <div class="chat-head-actions">
-        <button class="btn sec sm" data-act="memories" title="看看模型记住了什么（向量长期记忆）">记忆</button>        <button class="btn sec sm${detail.translate?.settings?.enabled ? ' on' : ''}" data-act="translate" id="btn-translate" title="跨语言对话：原文 / 译文可切换（默认关闭，开会多花钱）">🌐 翻译${detail.translate?.settings?.enabled ? '开' : ''}</button>
-        <button class="btn sec sm" data-act="prompt" title="看看这一轮到底给模型发了什么">查看提示词</button>
+        <button class="btn sec sm focus-toggle" data-act="focus" title="专注阅读，按 Esc 退出" aria-label="专注阅读" aria-pressed="${document.body.classList.contains('reading-only')}">${icon('focus')}${icon('exitFocus')}</button>
+        <button class="btn sec sm" data-act="reading" title="字体与配色" aria-label="字体与配色">Aa</button>
+        <button class="btn sec sm" data-act="find" title="查找会话原文" aria-label="查找会话原文">${icon('search',18)}</button>
+        <button class="btn sec sm" data-act="memories" title="看看模型记住了什么（向量长期记忆）">${icon('memories',17)}<span>记忆</span></button>
+        <button class="btn sec sm${detail.translate?.settings?.enabled ? ' on' : ''}" data-act="translate" id="btn-translate" title="跨语言对话：原文 / 译文可切换（默认关闭，开会多花钱）">${icon('translate',17)}<span>翻译</span>${detail.translate?.settings?.enabled ? '开' : ''}</button>
+        <button class="btn sec sm" data-act="export-story" aria-label="导出" title="导出故事">${icon("export",17)}<span>导出</span></button>
+        <button class="btn sec sm" data-act="prompt" title="看看这一轮到底给模型发了什么">${icon('prompt',17)}<span>提示词</span></button>
         ${detail.vn ? `<button class="btn sec sm${vnStageOn(detail) ? ' on' : ''}" data-act="vn-stage" id="btn-vn-stage" title="立绘舞台：背景 + 立绘 + 台词框（表情跟着状态栏变）">🎭 舞台${vnStageOn(detail) ? '开' : '关'}</button>` : ''}
         ${
           detail.vn && vnStageOn(detail)
@@ -2403,8 +2594,8 @@ function renderChatPanel(root, detail) {
                  }</button>`
             : ''
         }
-        <button class="btn sec sm" data-act="settings">设置</button>
-        <button class="btn sec sm" data-act="refresh">刷新</button>
+        <button class="btn sec sm" data-act="settings" aria-label="会话设置" title="会话设置">${icon("settings",17)}<span>设置</span></button>
+        <button class="btn sec sm" data-act="refresh" aria-label="刷新" title="刷新">${icon("refresh",17)}</button>
       </div>
     </div>
 
@@ -2425,27 +2616,67 @@ function renderChatPanel(root, detail) {
            后面的插值表达式变成真代码、把整段 HTML 变成普通字符串 —
            表现：页面某块整个消失 / 控制台报 "xxx is not defined"。
          首屏就按生效值决定画哪一种，避免"先画出来再闪一下消失"。 -->
-    <div class="messages" id="messages">${renderMessages(detail)}${pureChat ? '' : stateAreaHTML(detail)}</div>
+    <div class="messages" id="messages">${oldBox ? '' : renderMessages(detail)}${pureChat ? '' : stateAreaHTML(detail)}</div>
     ${pendingReplyHTML(detail)}
     ${generatingHTML(detail)}
     <button class="btn sec sm scroll-bottom hidden" data-act="scroll-bottom">↓ 回到最新</button>
 
     <div class="composer">
       <textarea id="composer-input" rows="2"
-        placeholder="说点什么…（Enter 发送，Shift+Enter 换行）"></textarea>
+        aria-label="输入消息" placeholder="${pureChat ? '输入消息…' : '写下你的回应…'}"></textarea>
       <div class="composer-side">
         <!-- ★ data-act 不能少：sendMessage 是靠 #chat-main 上的**委托监听器**
              根据 button[data-act] 分发的。少了这个属性，点「发送」会毫无反应
              （而且不报错）—— 这正是浏览器探针抓出来的问题。 -->
-        <button class="btn" id="btn-send" data-act="send" disabled>发送</button>
+        ${p
+          ? `<button class="btn" id="btn-send" data-act="send" disabled>发送 ${icon("send",16)}</button>`
+          : '<button class="btn" id="btn-send" data-act="connect">配置模型</button>'}
         <button class="btn sec hidden" id="btn-stop" data-act="stop">停止</button>
       </div>
     </div>
     <div class="composer-hint small faint">
-      上下文预算：${detail.provider ? `窗口 ${detail.provider.context_window} / 最大输出 ${detail.provider.max_tokens}（<strong>含思考过程</strong>）` : '未配置模型，无法对话'}
+      ${p ? `<span class="key-help">Enter 发送　·　Shift + Enter 换行</span>
+        <span>上下文预算：窗口 ${p.context_window} / 最大输出 ${p.max_tokens}（<strong>含思考过程</strong>）</span>`
+        : '<span>可先写草稿，配置模型后再发送。</span>'}
     </div>
   `;
 
+  if (oldBox) {
+    const slot = frame.content.querySelector('#messages');
+    // 普通收尾只补新气泡，保留已经展开的思考、翻译选择和历史富文本。
+    const old = new Map(previous.messages.map(m => [m.id, m]));
+    const nodes = new Map([...oldBox.querySelectorAll(':scope > .msg[data-id]')].map(n => [Number(n.dataset.id), n]));
+    const content = document.createDocumentFragment();
+    if (detail.messages_truncated) {
+      const more = document.createElement('button');
+      more.className = 'btn sec sm';
+      more.dataset.act = 'earlier';
+      more.textContent = `加载更早消息（已显示 ${detail.messages.length} / ${detail.messages_total}）`;
+      content.appendChild(more);
+    }
+    for (const [index, m] of detail.messages.entries()) {
+      const node = nodes.get(m.id);
+      if (node && !node.matches('.pending,.failed,.aborted,[data-rewriting]') &&
+          JSON.stringify(old.get(m.id)) === JSON.stringify(m)) {
+        content.appendChild(node);
+      } else {
+        const t = document.createElement('template');
+        t.innerHTML = renderMessages({ messages: [m], previousUser: forkableAt(detail.messages, index) });
+        content.appendChild(t.content);
+      }
+    }
+    slot.prepend(content);
+  }
+  main.replaceChildren(frame.content);
+  const composer = $('#composer-input', root);
+  composer.dataset.draftKey = drafts.key(detail);
+  composer.value = drafts.read(composer.dataset.draftKey)?.text ?? '';
+  sizeComposer(composer);
+  if (focused && oldBox) {
+    composer.focus({ preventScroll: true });
+    composer.setSelectionRange(...selection);
+  }
+  $('#btn-send', root).disabled = state.streaming || (Boolean(p) && !composer.value.trim());
   const box = $('#messages', root);
   if (box) box.scrollTop = box.scrollHeight;
   // 侧边栏的"显示选项"跟着这次渲染同步（没有 VN 舞台时整块藏起来）
@@ -2654,10 +2885,8 @@ function vnStageHTML(detail) {
  *   而"本轮"才是用户刚刚为这一次点击付的钱 —— 后者才是排查成本问题的依据。
  */
 function tokenStatsHTML(usage, detail) {
-  const total = detail?.total_tokens ?? 0;
-  if (!usage) {
-    return `<span title="累计值包含输入与输出 token；删消息后会按剩余消息重新估算">累计 ${total} token · 还没有可统计的调用</span>`;
-  }
+  const counts = `<span title="历史为保留消息估算之和。累计为本线启用统计以来已保存回复的模型上报量，含已撤回回复，不含另行翻译、总结和图片。">历史约 ${detail?.history_tokens ?? 0} · 对话累计上报 ${detail?.reported_tokens ?? 0} token</span>`;
+  if (!usage) return counts;
   const parts = [
     `本轮 输入 ${usage.prompt_tokens || 0}`,
     `输出 ${usage.completion_tokens || 0}`,
@@ -2668,7 +2897,7 @@ function tokenStatsHTML(usage, detail) {
     );
   }
   parts.push(`合计 ${usage.total_tokens || 0}`);
-  return `${parts.join(' · ')} ｜ <span title="累计值包含输入与输出 token；删消息后会按剩余消息重新估算">累计 ${total} token</span>`;
+  return `${parts.join(' · ')} ｜ ${counts}`;
 }
 
 /** 流式结束后就地更新统计条（不重建面板，避免打断用户正在看的滚动位置）。 */
@@ -2684,6 +2913,17 @@ function updateTokenStats(root, usage, detail) {
  * ★ 抽出来是为了避免两条流式路径各写一遍、然后各自演化 ——
  *   这个项目已经因为"预览与真实请求走两条路径"踩过一次坑（见 pitfalls 第 15 条）。
  */
+async function renderStream(root, bubble, response, id, revision, controller) {
+  const handlers = streamHandlers(root, bubble);
+  const guarded = Object.fromEntries(Object.entries(handlers).map(([name, fn]) =>
+    [name, data => { if (stillHere(id, revision) && controller === streamController) fn(data); }]));
+  try {
+    await consumeStream(response, guarded);
+  } finally {
+    flushDelta(bubble);
+  }
+}
+
 function streamHandlers(root, bubble) {
   return {
     onMeta: (data) => {
@@ -3041,16 +3281,17 @@ async function copyMessage(btn) {
   }
 }
 
-/** 编辑一条用户消息：改完会删掉它之后的所有内容，然后自动重新生成。 */
+/** 编辑并重新生成，成功时才改变历史。 */
 async function openEditDialog(root, signal, msg) {
   if (!msg) return;
+  const id = state.sessionId;
+  const revision = navigation;
   const m = modal({
     title: '编辑这条消息',
     width: 'wide',
     bodyHTML: `
       <div class="alert warn">
-        保存后会<strong>删除这条消息之后的全部内容</strong>（包括角色的回复），
-        然后用新的内容重新生成。被删的消息无法恢复。
+        新回复生成成功后会<strong>替换这轮问答并删除后续剧情</strong>。失败或中途停止时保留原对话。
       </div>
       <div class="field">
         <label>你说的话</label>
@@ -3070,43 +3311,10 @@ async function openEditDialog(root, signal, msg) {
       toastErr('内容不能为空');
       return;
     }
-    const btn = $('#btn-save-edit', m.root);
-    const restore = buttonLoading(btn, '保存中');
-    // ★ PATCH 与随后的重渲染之间存在一个"危险窗口"：
-    //   此刻界面上还是**编辑前的旧消息**（旧的 id、不 pending），用户可以点它上面的
-    //   「撤回 / 重新生成」，那两个操作会按旧 id 去删数据 —— 编辑的内容会被抹掉。
-    //   用 state.streaming 把整个窗口罩住（发消息和这两个操作都会先看这个标志），
-    //   等重渲染完成、拿到新的 id 之后再放开，最后才走重新生成。
-    state.streaming = true;
-    try {
-      const res = await api.patch(
-        `/narrative/sessions/${state.sessionId}/messages/${msg.id}`,
-        { content },
-      );
-      m.close();
-      if (signal?.aborted) return;
-      if (res.deleted_messages) {
-        toastOk(`已更新，并删除了其后的 ${res.deleted_messages} 条消息`);
-      } else {
-        toastOk('已更新');
-      }
-      await openSession(root, state.sessionId, signal);
-      // 新的历史已经渲染出来了，危险窗口结束，放开标志再交给重新生成
-      state.streaming = false;
-      // 编辑的意义就是"改完重来"：紧接着重新生成这一轮的回复。
-      // ★ 走 regenerate 而不是"再发一条"，历史里才不会出现两条重复的用户发言。
-      //   这里先插一个空白气泡当目标（原来的回复刚被后端删掉了），
-      //   否则重新生成的内容没有地方显示。
-      const freshBubble = appendMessage(root, { role: 'assistant', content: '', pending: true });
-      // ★ 不传 msg：让后端用"最后一条用户消息"当锚点。
-      //   刚才的 PATCH 已经把这条消息之后的内容全删了，所以它必然就是最后一条。
-      await regenerateMessage(root, signal, null, freshBubble);
-    } catch (err) {
-      toastErr(err.toDisplay ? err.toDisplay() : String(err));
-    } finally {
-      state.streaming = false;
-      restore();
-    }
+    if (!stillHere(id, revision) || state.streaming) return;
+    m.close();
+    const bubble = appendMessage(root, { role: 'assistant', content: '', pending: true });
+    await regenerateMessage(root, signal, null, bubble, { id: msg.id, content });
   };
 
   $('#btn-save-edit', m.root).addEventListener('click', save);
@@ -3122,6 +3330,8 @@ async function openEditDialog(root, signal, msg) {
 /** 撤回最后一轮：删掉最后一条用户消息及之后的内容，并把原话放回输入框。 */
 async function retractMessage(root, signal, msg) {
   if (!msg) return;
+  const id = state.sessionId;
+  const revision = navigation;
   const ok = await confirmDialog({
     title: '撤回这一轮',
     message:
@@ -3130,15 +3340,15 @@ async function retractMessage(root, signal, msg) {
     confirmText: '撤回',
     danger: true,
   });
-  if (!ok) return;
+  if (!ok || !stillHere(id, revision)) return;
 
   try {
-    const res = await api.post(
-      `/narrative/sessions/${state.sessionId}/messages/${msg.id}/retract`,
-    );
+    const res = await api.post(`/narrative/sessions/${id}/messages/${msg.id}/retract`);
+    if (!stillHere(id, revision)) return;
     toastOk(`已撤回（删除了 ${res.deleted_messages} 条消息）`);
-    await openSession(root, state.sessionId, signal);
+    await openSession(root, id, signal);
     await refreshSessions(root, signal);
+    if (!stillHere(id, revision + 1)) return;
     // 把原话放回输入框：撤回之后十有八九是要改一改再发
     const input = $('#composer-input', root);
     if (input && res.retracted_content) {
@@ -3159,13 +3369,12 @@ async function retractMessage(root, signal, msg) {
  * ★ 会删掉这条回复**之后**的内容 —— 那些内容是接着它写的，留着会前后矛盾。
  *   如果它后面确实还有内容，先让用户确认（这和撤回一样是破坏性操作）。
  */
-async function regenerateMessage(root, signal, msg, bubbleOverride) {
-  if (state.streaming) return;
+async function regenerateMessage(root, signal, msg, bubbleOverride, edit = null) {
+  if (state.streaming || signal?.aborted || !state.detail || state.detail.id !== state.sessionId) return;
+  const id = state.sessionId;
+  const revision = navigation;
   if (!state.sessionId) return;
-  // ★ msg 允许为空：编辑用户消息后要重写这一轮回复，那时被替换的回复
-  //   已经不存在了（后端 PATCH 就删掉了），没有 id 可传 → 让后端按
-  //   "最后一条用户消息"自己找锚点。以前这里传的是**用户消息的 id**，
-  //   而后端只接受 assistant 的 id，于是必然 400（红条一闪就没了）。
+  // 编辑走独立的改写接口，分叉或续写才会默认使用最后一条提问。
   const useLastUser = !msg || !msg.id;
 
   // 这条回复之后还有消息吗？有的话必须先确认（会一起删掉）
@@ -3178,20 +3387,20 @@ async function regenerateMessage(root, signal, msg, bubbleOverride) {
     const go = await confirmDialog({
       title: '重新生成这条回复',
       message:
-        `这条回复之后还有 ${followerCount} 条消息，它们会一起被删除（无法恢复）。\n\n` +
+        `新回复生成成功后将替换原回复，并删除后续 ${followerCount} 条消息。失败时保留原剧情。\n\n` +
         `用户消息本身不会被改动，也不会多出一条重复的发言。`,
-      confirmText: '删除并重新生成',
+      confirmText: '生成成功后替换',
       danger: true,
     });
     if (!go) return;
   }
 
   // ★ 目标气泡优先用调用方传进来的：
-  //   「编辑后自动重新生成」这条路上，被编辑的 assistant 回复在界面上还不存在
-  //   （数据库里刚被删掉），只能由调用方先插一个空白气泡再交给这里填充。
+  if (!stillHere(id, revision) || state.streaming) return;
   const bubble = bubbleOverride || nodes[index];
   if (!bubble) return;
   // 就地变成"生成中"，而不是先删再插（避免闪烁）
+  bubble.dataset.rewriting = '1';
   bubble.classList.add('pending');
   bubble.classList.remove('failed');
   bubble.querySelector('.msg-reason')?.classList.add('hidden');
@@ -3207,7 +3416,9 @@ async function regenerateMessage(root, signal, msg, bubbleOverride) {
   if (sendBtn) sendBtn.disabled = true;
   stopBtn?.classList.remove('hidden');
 
-  streamController = new AbortController();
+  clearTimeout(generatingTimer);
+  const controller = new AbortController();
+  streamController = controller;
   try {
     // ★ 路径里绝不能出现 undefined/null：那个会话已经被删掉时，
     //   模板串会拼出 `…/sessions/null/regenerate`，后端返回 422，
@@ -3219,15 +3430,17 @@ async function regenerateMessage(root, signal, msg, bubbleOverride) {
         status: 404,
       });
     }
-    const response = await fetch(
-      `${API_PREFIX}/narrative/sessions/${state.sessionId}/regenerate` +
-        (useLastUser ? '' : `?message_id=${msg.id}`),
-      {
-        method: 'GET',
-        headers: authSession.token ? { Authorization: `Bearer ${authSession.token}` } : {},
-        signal: streamController.signal,
+    const path = edit ? `/messages/${edit.id}/rewrite` :
+      '/regenerate' + (useLastUser ? '' : `?message_id=${msg.id}`);
+    const response = await fetch(`${API_PREFIX}/narrative/sessions/${id}${path}`, {
+      method: 'POST',
+      headers: {
+        ...(authSession.token ? { Authorization: `Bearer ${authSession.token}` } : {}),
+        ...(edit ? { 'Content-Type': 'application/json' } : {}),
       },
-    );
+      body: edit ? JSON.stringify({ content: edit.content }) : undefined,
+      signal: controller.signal,
+    });
     if (!response.ok) {
       const payload = await response.json().catch(() => null);
       throw Object.assign(new Error(payload?.message || `请求失败（HTTP ${response.status}）`), {
@@ -3235,11 +3448,7 @@ async function regenerateMessage(root, signal, msg, bubbleOverride) {
         status: response.status,
       });
     }
-    try {
-      await consumeStream(response, streamHandlers(root, bubble));
-    } finally {
-      flushDelta(bubble);
-    }
+    await renderStream(root, bubble, response, id, revision, controller);
   } catch (err) {
     if (err.name === 'AbortError') {
       bubble.classList.remove('pending');
@@ -3255,6 +3464,7 @@ async function regenerateMessage(root, signal, msg, bubbleOverride) {
       });
     }
   } finally {
+    if (!stillHere(id, revision) || streamController !== controller) return;
     state.streaming = false;
     streamController = null;
     if (sendBtn) sendBtn.disabled = false;
@@ -3267,12 +3477,22 @@ async function regenerateMessage(root, signal, msg, bubbleOverride) {
    发消息 + 流式接收
    ================================================================== */
 async function sendMessage(root, signal) {
-  if (state.streaming) return;
+  if (state.streaming || signal?.aborted) return;
+  const id = state.sessionId;
+  const revision = navigation;
   const input = $('#composer-input', root);
+  if (!id || id !== state.detail?.id || input?.dataset.draftKey !== drafts.key(state.detail)) {
+    toastWarn('会话正在切换，请稍后再发');
+    return;
+  }
   const text = (input?.value || '').trim();
   if (!text) return;
+  if (!state.detail.provider) return connectModel(root, signal);
 
+  const key = input.dataset.draftKey;
+  const requestId = drafts.begin(key, text);
   input.value = '';
+  sizeComposer(input);
   const sendBtn = $('#btn-send', root);
   const stopBtn = $('#btn-stop', root);
   sendBtn.disabled = true;
@@ -3291,20 +3511,22 @@ async function sendMessage(root, signal) {
     showTranslating(bubble, tr.target_lang, 'input');
   }
 
-  streamController = new AbortController();
-  const { signal: abortSignal } = streamController;
+  clearTimeout(generatingTimer);
+  const controller = new AbortController();
+  streamController = controller;
+  const { signal: abortSignal } = controller;
 
   try {
-    const url =
-      `${API_PREFIX}/narrative/sessions/${state.sessionId}/stream` +
-      `?content=${encodeURIComponent(text)}`;
-
-    const response = await fetch(url, {
-      method: 'GET',
-      headers: authSession.token ? { Authorization: `Bearer ${authSession.token}` } : {},
+    const response = await fetch(`${API_PREFIX}/narrative/sessions/${id}/stream`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${authSession.token}`, 'Content-Type': 'application/json',
+        'Idempotency-Key': requestId,
+      },
+      body: JSON.stringify({ content: text }),
       signal: abortSignal,
     });
-
+    if (response.ok) drafts.accepted(key, requestId);
     if (!response.ok) {
       // 校验失败（404 / 400 / 401）走的是普通 JSON 响应，此时流还没开始
       let payload = null;
@@ -3313,17 +3535,14 @@ async function sendMessage(root, signal) {
       } catch {
         payload = null;
       }
+      if (response.status === 409 && payload?.detail?.message_id) drafts.accepted(key, requestId);
       throw Object.assign(new Error(payload?.message || `请求失败（HTTP ${response.status}）`), {
         display: payload?.message || `请求失败（HTTP ${response.status}）`,
         status: response.status,
       });
     }
 
-    try {
-      await consumeStream(response, streamHandlers(root, bubble));
-    } finally {
-      flushDelta(bubble);
-    }
+    await renderStream(root, bubble, response, id, revision, controller);
   } catch (err) {
     if (err.name === 'AbortError') {
       bubble.classList.remove('pending');
@@ -3337,12 +3556,14 @@ async function sendMessage(root, signal) {
         );
       }
     } else {
+      if (stillHere(id, revision)) toastErr(err.display || err.message || '发送失败，已保留草稿');
       failBubble(bubble, {
         message: err.display || err.message || '发送失败',
         code: err.status === 0 ? 'NETWORK_ERROR' : 'REQUEST_FAILED',
       });
     }
   } finally {
+    if (!stillHere(id, revision) || streamController !== controller) return;
     state.streaming = false;
     streamController = null;
     sendBtn.disabled = false;
@@ -3415,7 +3636,12 @@ function appendReasoning(bubble, delta) {
     else bubble.appendChild(box);
   }
   box.classList.remove('hidden');
-  box.textContent += delta;
+  if (!thoughts.has(bubble)) {
+    const node = document.createTextNode('');
+    box.replaceChildren(node);
+    thoughts.set(bubble, new ReasoningBuffer(text => node.appendData(text)));
+  }
+  thoughts.get(bubble).append(delta);
 }
 
 function appendDelta(root, bubble, delta) {
@@ -3443,6 +3669,8 @@ function appendDelta(root, bubble, delta) {
 }
 
 function flushDelta(bubble) {
+  thoughts.get(bubble)?.flush();
+  thoughts.delete(bubble);
   const buffer = bubble && streamBuffers.get(bubble);
   if (!buffer) return;
   buffer.flush();
@@ -3612,18 +3840,34 @@ function failBubble(bubble, data) {
 }
 
 async function silentReload(root) {
-  if (!state.sessionId) return;
+  const id = state.sessionId;
+  const revision = navigation;
+  const request = ++reloadRevision;
+  if (!id) return;
   try {
     // ★ 先把这一轮的「上下文用量」记下来：
     //   renderChatPanel 会重建整个头部，如果不带过去，
     //   刚显示出来的用量提示会在流结束的瞬间被抹掉（探针里实测到了这个闪烁）。
     const previousMeta = $('#chat-sub .chat-meta', root)?.textContent || '';
-    const detail = await api.get(`/narrative/sessions/${state.sessionId}`);
+    const detail = await detailPage(id, pageRequest?.signal);
+    if (request !== reloadRevision || !stillHere(id, revision) || streamController) return;
+    const previous = state.detail;
+    if (previous?.id === id && detail.messages_truncated) {
+      const overlap = previous.messages.findIndex(m => m.id === detail.messages[0]?.id);
+      if (overlap > 0 && overlap + detail.messages.length <= detail.messages_total) {
+        detail.messages.unshift(...previous.messages.slice(0, overlap));
+        detail.messages_truncated = detail.messages.length < detail.messages_total;
+      }
+    }
     state.detail = detail;
     // 只更新标题栏统计与消息列表，不重置用户正在看的滚动位置
     const box = $('#messages', root);
     const atBottom = box ? box.scrollHeight - box.scrollTop - box.clientHeight < 120 : true;
-    renderChatPanel(root, detail);
+    const oldTop = box?.scrollTop || 0;
+    renderChatPanel(root, detail, previous);
+    if (!atBottom) $('#messages', root).scrollTop = oldTop;
+    hydrateRichMessages(root);
+    if (detail.generating) scheduleGeneratingPoll(root, id);
     // 重建头部会把 token 统计重置成"还没调用"，这里用记住的上一轮用量补回来
     updateTokenStats(root, state.usage, detail);
     if (previousMeta) {
@@ -3645,90 +3889,83 @@ async function silentReload(root) {
 /* ==================================================================
    SSE 解析（与后端 sse_event 严格对应）
    ================================================================== */
-async function consumeStream(response, handlers) {
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder('utf-8');
-  let buffer = '';
-  let eventName = 'message';
-  let dataLines = [];
 
-  const flush = () => {
-    if (!dataLines.length) {
-      eventName = 'message';
-      return;
-    }
-    const raw = dataLines.join('\n');
-    dataLines = [];
-    const name = eventName;
-    eventName = 'message';
-    let data = {};
-    try {
-      data = JSON.parse(raw);
-    } catch {
-      return; // 解析不了的片段直接跳过，不能因此中断整个流
-    }
-    if (name === 'meta') handlers.onMeta?.(data);
-    else if (name === 'notes') handlers.onNotes?.(data);
-    else if (name === 'reason') handlers.onReason?.(data.delta || '');
-    else if (name === 'delta') handlers.onDelta?.(data.delta || '');
-    else if (name === 'translating') handlers.onTranslating?.(data);
-    else if (name === 'image_start') handlers.onImageStart?.(data);
-    else if (name === 'image') handlers.onImage?.(data);
-    else if (name === 'done') handlers.onDone?.(data);
-    else if (name === 'error') handlers.onError?.(data);
-  };
-
-  for (;;) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-
-    let index;
-    while ((index = buffer.indexOf('\n')) >= 0) {
-      const line = buffer.slice(0, index).replace(/\r$/, '');
-      buffer = buffer.slice(index + 1);
-
-      if (line === '') {
-        // 空行 = 一条事件结束（SSE 规范的硬性约定）
-        flush();
-      } else if (line.startsWith(':')) {
-        // 注释行（心跳），忽略
-      } else if (line.startsWith('event:')) {
-        eventName = line.slice(6).trim();
-      } else if (line.startsWith('data:')) {
-        dataLines.push(line.slice(5).trim());
-      }
-    }
-  }
-  flush();
-}
 
 /* ==================================================================
    新建会话
    ================================================================== */
-async function openCreateDialog(root, signal) {
-  let cards;
-  let providers;
+// 新建与设置共用列表。当前角色可能排在第一页以外，不能悄悄选中另一张。
+async function cardChoices(id, signal) {
+  const page = await api.get('/character-cards', { scope: 'all', limit: 100 }, { signal });
+  if (id && !page.items.some(card => card.id === id)) {
+    const card = await api.get(`/character-cards/${id}`, null, { signal });
+    page.items.unshift({ ...card, has_greeting: Boolean(card.greeting) });
+  }
+  return page.items;
+}
+
+async function presetChoices(signal) {
   try {
-    [cards, providers] = await Promise.all([
-      api.get('/character-cards', { scope: 'all', limit: 100 }),
-      api.get('/providers'),
+    const result = await api.get('/prompt-presets', null, { signal });
+    return Array.isArray(result) ? result : result.items;
+  } catch {
+    return null;
+  }
+}
+
+function presetSelect(presets, boundId) {
+  if (!presets || (boundId && !presets.some(p => p.id === boundId))) {
+    return '<div class="hint">预设列表暂不可用，保留原设置。</div>';
+  }
+  const active = presets.find(p => p.is_active);
+  return `<select name="prompt_preset_id" aria-label="提示词预设">
+    <option value="">${active ? `跟随全局默认 · ${esc(active.name)}` : '使用系统默认'}</option>
+    ${presets.map(p => `<option value="${p.id}" ${p.id === boundId ? 'selected' : ''}>${esc(p.name)}${p.is_active ? '（全局默认）' : ''}</option>`).join('')}
+  </select>`;
+}
+
+async function showCreatedSession(root, id) {
+  const live = activeSignal;
+  if (live?.aborted) return;
+  state.status = 'active';
+  state.sessionId = id;
+  $('#session-search', root).value = '';
+  $$('#chat-status button', root).forEach(b => b.classList.toggle('active', b.dataset.status === 'active'));
+  const startedAt = navigation;
+  await refreshSessions(root, live);
+  if (startedAt === navigation) await openSession(root, id, live);
+}
+
+export async function openCreateDialog(root, signal, { cardId, onCreated } = {}) {
+  let cards, providers, presets;
+  try {
+    [cards, providers, presets] = await Promise.all([
+      cardChoices(cardId, signal),
+      api.get('/providers', null, { signal }),
+      presetChoices(signal),
     ]);
   } catch (err) {
-    toastErr(err.toDisplay ? err.toDisplay() : String(err));
+    if (!signal?.aborted) toastErr(err.toDisplay ? err.toDisplay() : String(err));
     return;
   }
   if (signal?.aborted) return;
-
-  if (!cards.items.length) {
-    toastWarn('还没有可用的角色卡，请先到「角色卡」页新建或复制一张');
+  if (!cards.length) {
+    const first = modal({
+      title: '选一个开始方式',
+      width: 'narrow',
+      bodyHTML: '还没有可用的角色卡。你可以先去卡库新建或导入角色，也可以直接和模型聊天。',
+      footHTML: `<button class="btn sec" data-close id="first-pure">纯聊天</button>
+        <button class="btn" data-close id="first-card">前往角色卡</button>`,
+    });
+    $('#first-card', first.foot).onclick = () => $('#nav [data-route="cards"]').click();
+    $('#first-pure', first.foot).onclick = () => openPureChatDialog(root, signal);
     return;
   }
 
-  const cardOptions = cards.items
+  const cardOptions = cards
     .map(
       (c) =>
-        `<option value="${c.id}">${esc(c.name)}${c.is_owner ? '' : '（公开卡）'} #${c.id}${
+        `<option value="${c.id}" ${c.id === cardId ? 'selected' : ''}>${esc(c.name)}${c.is_owner ? '' : '（公开卡）'} #${c.id}${
           c.has_greeting ? '' : ' · 无开场白'
         }</option>`,
     )
@@ -3749,22 +3986,24 @@ async function openCreateDialog(root, signal) {
     title: '新建叙事会话',
     bodyHTML: `
       <div class="field">
-        <label>角色卡</label>
+        <label for="sel-card">角色卡</label>
         <select name="character_card_id" id="sel-card">${cardOptions}</select>
-        <div class="hint">「全部可见」范围内包含别人公开的卡 —— 能用来开局，但不能修改它。</div>
+        <div class="hint">可以使用公开角色。更多角色可从卡库直接开聊。</div>
       </div>
       <div class="field">
         <label>模型配置</label>
         ${
           providerOptions
             ? `<select name="llm_provider_id">${providerOptions}</select>`
-            : `<div class="alert warn">你还没有配置任何模型。会话可以先建好，但要点「模型配置」加一个才能对话。</div>`
+            : `<div class="alert warn">还没有可用模型。可以先创建会话，再点输入框旁的「配置模型」。</div>`
         }
       </div>
+      <div class="field">
+        <label>提示词预设</label>
+        ${presetSelect(presets)}
+      </div>
       ${textField('会话标题（可选）', 'title', '', { placeholder: '留空则用「角色名 · 时间」' })}
-      <div class="alert info">
-        这张卡的开场白会成为对话的第一条消息 —— 你打开会话就能看到角色先开口。
-      </div>`,
+      <div class="hint">有开场白时，角色会先开口。创建会话不会调用模型。</div>`,
     footHTML: `
       <button class="btn sec" data-close>取消</button>
       <button class="btn" id="btn-create">创建会话</button>`,
@@ -3779,19 +4018,14 @@ async function openCreateDialog(root, signal) {
         title: values.title?.trim() || null,
       };
       if (providerOptions) payload.llm_provider_id = Number(values.llm_provider_id);
+      if (values.prompt_preset_id) payload.prompt_preset_id = Number(values.prompt_preset_id);
 
       const created = await api.post('/narrative/sessions', payload);
       m.close();
-      // ★ 创建**已经成功**了，就不能因为"手里那个视图信号失效了"而丢掉它。
-      //   弹窗开着的这段时间里视图可能被重渲染过（切页 / 再次进入对话页），
-      //   此时旧 signal 已 abort —— 以前这里直接 return，用户看到的是
-      //   "提示说会话已创建，界面却毫无反应"（探针偶发变红就是撞上了这个）。
-      //   改用**当前**的视图信号做后续刷新与打开。
-      const live = activeSignal;
       toastOk('会话已创建');
-      state.sessionId = created.id;
-      await refreshSessions(root, live);
-      await openSession(root, created.id, live);
+      if (signal?.aborted) return;
+      if (onCreated) await onCreated(created.id);
+      else await showCreatedSession(root, created.id);
     } catch (err) {
       toastErr(err.toDisplay ? err.toDisplay() : String(err));
     } finally {
@@ -3825,18 +4059,14 @@ async function openPureChatDialog(root, signal) {
   const m = modal({
     title: '新建纯聊天（无角色）',
     bodyHTML: `
-      <div class="alert info">
-        纯聊天<strong>不选角色卡</strong>：不装人设、不套提示词预设与内置守卫、不注入状态协议，
-        用的是「通用助手」提示词。适合两件事：<strong>确认自己的 API 配置到底通不通</strong>、
-        以及不想建角色卡时直接聊两句。
-      </div>
+      <div class="hint mb8">直接和模型对话，使用通用助手提示词，跳过角色设定和剧情规则。</div>
       <div class="field">
         <label>模型配置</label>
         ${
           providerOptions
             ? `<select name="llm_provider_id">${providerOptions}</select>
-               <div class="hint">换一个配置再发一句话，就能对比不同 API / 协议 / 参数的表现（适配层验收台）。</div>`
-            : `<div class="alert warn">你还没有配置任何模型。会话可以先建好，但要点「模型配置」加一个才能对话。</div>`
+               <div class="hint">之后可以在会话设置里更换模型。</div>`
+            : `<div class="alert warn">还没有可用模型。可以先创建会话，再点输入框旁的「配置模型」。</div>`
         }
       </div>
       ${textField('会话标题（可选）', 'title', '', { placeholder: '留空则用「纯聊天 · 时间」' })}`,
@@ -3853,12 +4083,8 @@ async function openPureChatDialog(root, signal) {
       if (providerOptions) payload.llm_provider_id = Number(values.llm_provider_id);
       const created = await api.post('/narrative/sessions', payload);
       m.close();
-      // 理由同上面「新建会话」：创建成功就必须打开，别被旧信号吞掉。
-      const live = activeSignal;
       toastOk('纯聊天会话已创建');
-      state.sessionId = created.id;
-      await refreshSessions(root, live);
-      await openSession(root, created.id, live);
+      if (!signal?.aborted) await showCreatedSession(root, created.id);
     } catch (err) {
       toastErr(err.toDisplay ? err.toDisplay() : String(err));
     } finally {
@@ -3947,10 +4173,15 @@ async function deleteSession(root, id, signal) {
 /* ==================================================================
    提示词 / 设置
    ================================================================== */
-function showPromptDialog() {
+async function showPromptDialog() {
   const detail = state.detail;
-  if (!detail?.prompt) {
-    toastErr('请先打开一个会话');
+  if (!detail) return;
+  try {
+    const preview = await api.get(`/narrative/sessions/${detail.id}/prompt`, {}, { signal: pageRequest?.signal });
+    if (state.detail !== detail) return;
+    detail.prompt = preview;
+  } catch (err) {
+    if (err.name !== 'AbortError') toastErr(err.message);
     return;
   }
   const sourceText = {
@@ -4640,7 +4871,7 @@ async function openTranslateDialog(root, signal) {
       const btn = $('#btn-translate', root);
       if (btn) {
         btn.classList.toggle('on', Boolean(panel.settings?.enabled));
-        btn.textContent = `🌐 翻译${panel.settings?.enabled ? '开' : ''}`;
+        btn.innerHTML = `${icon('translate',17)}<span>翻译</span>${panel.settings?.enabled ? '开' : ''}`;
       }
     } catch (err) {
       toastErr(err.toDisplay ? err.toDisplay() : String(err));
@@ -4650,38 +4881,64 @@ async function openTranslateDialog(root, signal) {
   });
 }
 
-async function openSettingsDialog(root, signal) {
+async function connectModel(root, signal) {
+  const id = state.sessionId;
+  const revision = navigation;
+  const btn = $('#btn-send', root);
+  if (!btn || btn.disabled || !id || !stillHere(id, revision)) return;
+  btn.disabled = true;
+  try {
+    const providers = await api.get('/providers', null, { signal });
+    if (!stillHere(id, revision)) return;
+    if (providers.length) return await openSettingsDialog(root, signal, providers);
+    createSessionProvider(async providerId => {
+      if (!stillHere(id, revision)) {
+        toastOk('配置已创建，可在会话设置里选用。');
+        return;
+      }
+      try {
+        await api.patch(`/narrative/sessions/${id}`, { llm_provider_id: providerId });
+      } catch (err) {
+        toastErr('配置已创建，绑定失败。请在会话设置中选择模型。');
+        return;
+      }
+      if (!stillHere(id, revision)) return;
+      toastOk('已绑定模型');
+      await openSession(root, id, signal);
+      await refreshSessions(root, signal);
+    });
+  } catch (err) {
+    if (!signal.aborted) toastErr(err.toDisplay?.() || String(err));
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function openSettingsDialog(root, signal, available = null) {
   const detail = state.detail;
   if (!detail) return;
 
-  let providers;
-  let cards;
-  let presets;
+  let providers, cards, presets;
   try {
     [providers, cards, presets] = await Promise.all([
-      api.get('/providers'),
-      api.get('/character-cards', { scope: 'all', limit: 100 }),
-      // ★ 预设列表接口返回的是**数组**（不是分页壳），所以这里统一成数组再挑默认项
-      api
-        .get('/prompt-presets')
-        .then((res) => ({ items: Array.isArray(res) ? res : res?.items || [] }))
-        .catch(() => ({ items: [] })),
+      available ?? api.get('/providers', null, { signal }),
+      detail.pure_chat ? [] : cardChoices(detail.character_card?.id, signal),
+      detail.pure_chat ? [] : presetChoices(signal),
     ]);
   } catch (err) {
-    toastErr(err.toDisplay ? err.toDisplay() : String(err));
+    if (!signal?.aborted) toastErr(err.toDisplay ? err.toDisplay() : String(err));
     return;
   }
-
-  const boundId = detail.prompt_preset?.id ?? '';
-  const globalDefault = (presets.items || []).find((p) => p.is_active);
+  if (signal?.aborted || detail !== state.detail) return;
 
   const m = modal({
     title: '会话设置',
     bodyHTML: `
-      <div class="field">
+      ${detail.pure_chat ? '<p class="hint mb8">纯聊天使用通用助手，不加载角色和剧情规则。</p>' : `<div class="field">
         <label>角色卡</label>
-        <select name="character_card_id">
-          ${cards.items
+        <select name="character_card_id" ${cards.length ? '' : 'disabled'}>
+          ${detail.character_card ? '' : '<option value="">无角色</option>'}
+          ${cards
             .map(
               (c) =>
                 `<option value="${c.id}" ${c.id === detail.character_card?.id ? 'selected' : ''}>${esc(
@@ -4690,11 +4947,12 @@ async function openSettingsDialog(root, signal) {
             )
             .join('')}
         </select>
-        <div class="hint">换卡只影响之后的对话，已经聊过的内容不会改写。</div>
-      </div>
+        ${cards.length ? '<div class="hint">换卡只影响之后的对话，已有内容保持原样。</div>' : ''}
+      </div>`}
       <div class="field">
         <label>模型配置</label>
         <select name="llm_provider_id">
+          ${detail.provider ? '' : '<option value="">暂未指定模型</option>'}
           ${providers
             .map(
               (p) =>
@@ -4706,62 +4964,21 @@ async function openSettingsDialog(root, signal) {
         </select>
         <div class="hint">不同模型对同一段剧情的人设把握差异很大，可以随时切换对比。</div>
       </div>
-      <div class="field">
-        <label>提示词预设（决定模型怎么工作：规则 / 破甲 / 输出格式）</label>
-        <select name="prompt_preset_id">
-          <option value="" ${boundId === '' ? 'selected' : ''}>
-            ${globalDefault ? `不单独绑定（用全局默认：${esc(globalDefault.name)}）` : '不单独绑定（用系统内置装配）'}
-          </option>
-          ${(presets.items || [])
-            .map(
-              (p) =>
-                `<option value="${p.id}" ${p.id === boundId ? 'selected' : ''}>${esc(p.name)}${
-                  p.is_active ? '（全局默认）' : ''
-                }</option>`,
-            )
-            .join('')}
-        </select>
+      ${detail.pure_chat ? '' : `<div class="field">
+        <label>提示词预设</label>
+        ${presetSelect(presets, detail.prompt_preset?.id)}
         <div class="hint">
-          角色卡说明「这是谁」、世界书说明「世界有什么」，预设则规范
-          <strong>模型该怎么表现</strong>（含深度注入的规则块）。
-          当前实际生效：
-          <strong>${
-            detail.effective_preset
-              ? `${esc(detail.effective_preset.name)}（${
-                  detail.effective_preset.from === 'session' ? '本会话绑定' : '全局默认'
-                }）`
-              : '系统内置装配'
-          }</strong>
-          <br />
-          另外<strong>永远叠加</strong>着一份内置守卫规则：
-          ${
-            detail.builtin_guard
-              ? `<strong>${esc(detail.builtin_guard.name)}</strong>` +
-                (detail.builtin_guard.min_reply_chars
-                  ? `（要求每次回复不少于 ${detail.builtin_guard.min_reply_chars} 字）`
-                  : '')
-              : '<strong>已被删除（当前不生效）</strong>'
-          }
-          —— 可在「提示词预设」页修改或还原。
+          当前使用<strong>${esc(detail.effective_preset?.name || '系统默认')}</strong>。
+          ${detail.builtin_guard
+            ? `另外应用「${esc(detail.builtin_guard.name)}」${detail.builtin_guard.min_reply_chars ? `（每次回复至少 ${detail.builtin_guard.min_reply_chars} 字）` : ''}。`
+            : '内置守卫规则已删除，可在「提示词预设」页还原。'}
         </div>
       </div>
-      <div class="field">
-        <label>对话分支（平行世界）</label>
-        <div class="hint">
-          <!-- ★ 这里**没有开关**（用户 2026-10-13 拍板去掉）：入口常驻在每条
-               角色回复下面的「🌿 分支」，点它之后有确认弹窗，取消就什么都不发生。
-               提前拨一个开关防不了误点，只会制造"关着时入口消失"的困惑。 -->
-          在某条角色回复下面点「🌿 分支」，可以让 AI 对这一段剧情<strong>另写一条走向</strong>，
-          生成前会先问你一次。
-          <br />
-          两条世界线<strong>完全独立</strong>：各自有自己的对话历史、长期记忆、
-          结构化状态与剧情总结 —— 在一条线里说话、改状态、做总结，
-          <strong>都不会影响另一条</strong>。
-          <br />
-          只支持两条线（主线 + 平行线）。
-          ${detail.branch?.has_sibling ? '<br />当前已有两条世界线，可用会话上方的切换器来回切（删除也在那一行）。' : ''}
-        </div>
-      </div>
+      <details class="guide">
+        <summary>如何创建剧情分支？</summary>
+        <p>在角色回复下点「分支」并确认，模型会写出另一种走向。主线和平行线各自保存对话、记忆、状态与总结。每个故事最多保留这两条线。</p>
+        ${detail.branch?.has_sibling ? '<p>当前已有两条线，可在会话上方切换或删除。</p>' : ''}
+      </details>`}
       ${
         detail.rolling_summary
           ? `<div class="field">
@@ -4771,8 +4988,7 @@ async function openSettingsDialog(root, signal) {
                    : ''
                }）</label>
                <div class="hint mb8">
-                 每积累若干轮自动合并一次：把「旧总结 + 新一块对话」重写成**一份**新总结，
-                 旧总结被替换（所以同一段剧情只占一份 token）。被覆盖的对话不再逐条发送给模型。
+                 每隔几轮合并旧总结和新增对话，已总结的内容不再逐条发给模型。
                </div>
                <pre class="prompt-view">${esc(detail.rolling_summary)}</pre>
              </div>`
@@ -4786,13 +5002,14 @@ async function openSettingsDialog(root, signal) {
     const restore = buttonLoading(e.target, '保存中');
     try {
       const values = formValues(m.root);
-      await api.patch(`/narrative/sessions/${detail.id}`, {
-        character_card_id: Number(values.character_card_id),
-        llm_provider_id: Number(values.llm_provider_id),
-        // ★ 空字符串的语义是"解绑"（后端用 model_fields_set 区分"没提交"与"提交了 null"），
-        //   所以这里必须显式发 null，不能省略这个字段。
-        prompt_preset_id: values.prompt_preset_id ? Number(values.prompt_preset_id) : null,
-      });
+      const payload = {};
+      if (values.character_card_id) payload.character_card_id = Number(values.character_card_id);
+      if (values.llm_provider_id) payload.llm_provider_id = Number(values.llm_provider_id);
+      // 空值表示主动解绑。列表加载失败时不提交，避免意外覆盖已有选择。
+      if ('prompt_preset_id' in values) {
+        payload.prompt_preset_id = values.prompt_preset_id ? Number(values.prompt_preset_id) : null;
+      }
+      await api.patch(`/narrative/sessions/${detail.id}`, payload);
       // ★ 这里**不再**调 `/branch` 开关接口（用户 2026-10-13 拍板去掉那个开关：
       //   分支始终可用，防误点靠点「🌿 分支」之后的确认弹窗）。
       m.close();

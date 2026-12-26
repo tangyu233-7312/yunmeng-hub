@@ -163,7 +163,7 @@ export function showAbout() {
    *
    * ★ 这里必须**按运行环境分支**（浏览器 / 桌面壳）：
    *   桌面壳有「数据」菜单能一键切，浏览器没有 —— 说错任何一边，
-   *   用户都会按着找却找不到（本项目犯过，见 docs/pitfalls.md §48）。
+   *   用户都会按着找却找不到（本项目犯过，见 docs/pitfalls.md）。
    */
   function renderStorageNotes(env) {
     const box = m.root.querySelector('#about-storage-notes');

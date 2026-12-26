@@ -1,29 +1,9 @@
 #!/usr/bin/env python
-"""上传 GitHub 前的"纯净度"自检：确保个人使用痕迹与密钥不会进公开仓库。
+"""发布前检查敏感路径、凭据和个人标识。
 
-==================== 为什么需要这个脚本 ====================
-这个仓库是在**真实使用**中长出来的：里面混着贡献者本机的路径、真实账号名、
-AI 丢过来的截图、以及运行期数据（向量库、日志、导出）。
-发到公开仓库前必须逐项确认"哪些**绝对不能进**" —— 而"看一眼"是查不全的
-（本项目刚踩过：一个 `.dsh-drop/` 个人截图已经被 git 跟踪了很久）。
-
-==================== 三级结论 ====================
-    BLOCKER  绝不能发布：真实密钥、`.env`、数据库转储、运行期数据、个人截图目录、
-             **以及 `--name` 明确指定的个人标识（真名 / 账号名）**
-    WARN     需要人确认：疑似密钥、个人标识（本机路径/账号名）、可疑二进制
-    OK       通过
-
-==================== 怎么判断"会不会被发布" ====================
-    · 在 git 仓库里：以 `git ls-files`（**实际会被提交的文件**）为准，
-      再用 `git check-ignore` 判断某个路径是否被忽略。
-    · 不在 git 仓库里（比如刚 robocopy 出来的干净副本）：遍历文件系统，
-      把"将要发布的目录"整体当作候选。
-
-用法：
-    python scripts/prepublish_check.py              # 检查当前目录
-    python scripts/prepublish_check.py --root DIR    # 检查指定目录
-    python scripts/prepublish_check.py --name 真名  # 追加"个人标识"关键词（可多次，命中即 BLOCKER）
-退出码：0 = 没有 BLOCKER；1 = 有 BLOCKER（不要上传）。
+默认检查 Git 跟踪的工作区文件，非 Git 目录扫描全部内容。
+--staged 导出暂存区后扫描，未暂存的修改不会掩盖即将提交的内容。
+--name 可重复指定个人标识。仅输出命中位置，不打印凭据。
 """
 
 from __future__ import annotations
@@ -33,6 +13,7 @@ import json
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 # ------------------------------------------------------------------
@@ -50,6 +31,8 @@ FORBIDDEN_PATHS: tuple[tuple[str, str], ...] = (
     ("config", "本机密钥与路径历史"),
     (".pytest-data", "测试数据库、日志与密钥"),
     (".env-backups", "本机配置备份"),
+    ("release", "本地发行包和打包中间文件"),
+    ("desktop/dist", "打包后端"),
     ("desktop/node_modules", "桌面端依赖"),
     ("desktop/.build-venv", "打包用虚拟环境"),
 )
@@ -60,6 +43,7 @@ DATA_ALLOWLIST: tuple[str, ...] = ("data/test-cards/",)
 #: 密钥/凭据形状
 SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("OpenAI 风格密钥", re.compile(r"\bsk-[A-Za-z0-9_-]{20,}")),
+    ("GitHub 令牌", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,})")),
     ("AWS Access Key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
     ("Anthropic 密钥", re.compile(r"\bsk-ant-[A-Za-z0-9_-]{20,}")),
     ("Google API Key", re.compile(r"\bAIza[0-9A-Za-z_-]{30,}")),
@@ -78,6 +62,7 @@ PERSONAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 #: 数据库转储（schema.sql 是建表脚本，允许）
 DB_DUMP_PATTERNS: tuple[str, ...] = (
+    "*.ymbackup", "*.key", "*.pem", "*.p12", "*.pfx", "*.sqlite", "*.sqlite-*",
     "*.sql.gz", "*.sqlite3", "*.db", "*.dump", "*.bak.sql",
     "*.sqlite3-wal", "*.sqlite3-shm", "*.db-wal", "*.db-shm",
 )
@@ -85,7 +70,7 @@ DB_DUMP_PATTERNS: tuple[str, ...] = (
 #: 文本文件后缀（只在这些文件里扫内容）
 TEXT_SUFFIXES = {
     ".py", ".js", ".ts", ".css", ".html", ".json", ".md", ".txt", ".yml", ".yaml",
-    ".toml", ".ini", ".cfg", ".env", ".example", ".ps1", ".sh", ".sql", ".jsonl", ".cmd", ".bat",
+    ".toml", ".ini", ".cfg", ".env", ".example", ".ps1", ".sh", ".sql", ".jsonl", ".cmd", ".bat", ".tsv", ".csv", ".spec", ".svg", ".psm1", ".mjs", ".cjs",
 }
 #: 单个文件最大扫描体积（超过就跳过，避免读进大二进制）
 MAX_SCAN_BYTES = 2 * 1024 * 1024
@@ -167,6 +152,23 @@ def published_files(root: Path) -> tuple[list[Path], bool]:
 
 
 def scan(args: argparse.Namespace) -> dict:
+    """扫描工作区，或将暂存区导出到独立目录后逐项检查。"""
+    if not getattr(args, "staged", False):
+        return _scan_tree(args)
+    root = Path(args.root).resolve()
+    if not (root / ".git").exists():
+        raise RuntimeError("--staged 需要指定 Git 仓库根目录")
+    with tempfile.TemporaryDirectory(prefix="ymh-index-") as tmp:
+        _git(root, "checkout-index", "--all", "--ignore-skip-worktree-bits",
+             "--prefix=" + Path(tmp).as_posix() + "/")
+        report = _scan_tree(argparse.Namespace(root=tmp, name=args.name))
+    report["in_git"] = True
+    report["root"] = str(root)
+    report["notes"][:2] = ["判定依据：Git 暂存区快照"]
+    return report
+
+
+def _scan_tree(args: argparse.Namespace) -> dict:
     root = Path(args.root).resolve()
     files, in_git = published_files(root)
     blockers: list[str] = []
@@ -175,7 +177,7 @@ def scan(args: argparse.Namespace) -> dict:
 
     notes.append(f"检查目录：{root}")
     notes.append(
-        "判定依据：" + ("git ls-files（仓库里**实际会被提交**的文件）" if in_git else "文件系统遍历（非 git 目录）")
+        "判定依据：" + ("Git 跟踪文件的工作区内容" if in_git else "文件系统遍历（非 git 目录）")
     )
     notes.append(f"候选文件数：{len(files)}")
 
@@ -198,7 +200,11 @@ def scan(args: argparse.Namespace) -> dict:
         if any(rel == prefix or rel.startswith(prefix + "/") for prefix, _ in FORBIDDEN_PATHS):
             blockers.append(f"敏感文件被纳入发布：{rel}")
             continue
-        if path.name == ".env" or (path.name.startswith(".env.") and path.name != ".env.example"):
+        if path.is_symlink():
+            blockers.append(f"发布内容含符号链接：{rel}")
+            continue
+        lower = path.name.lower()
+        if lower == ".env" or (lower.startswith(".env.") and lower != ".env.example") or lower.endswith((".env", ".env.bak")):
             blockers.append(f"环境配置或备份被纳入发布：{rel}")
             continue
         if rel.startswith("data/") and not rel.startswith(DATA_ALLOWLIST):
@@ -208,10 +214,10 @@ def scan(args: argparse.Namespace) -> dict:
             blockers.append(f"疑似数据库转储：{rel}")
             continue
         if any(path.match(p) for p in DB_DUMP_PATTERNS):
-            blockers.append(f"疑似数据库转储：{rel}")
+            blockers.append(f"疑似数据库、备份或密钥文件：{rel}")
             continue
 
-        if path.suffix.lower() not in TEXT_SUFFIXES:
+        if path.suffix.lower() not in TEXT_SUFFIXES and path.name not in {".gitignore", "LICENSE"}:
             continue
         try:
             if path.stat().st_size > MAX_SCAN_BYTES:
@@ -222,10 +228,10 @@ def scan(args: argparse.Namespace) -> dict:
             warns.append(f"读取失败：{rel}（{exc}）")
             continue
 
-        # ★ 测试范围（tests/ 与假模型/冒烟脚本）里的密钥形状降级为 WARN：
+        # 测试样本里疑似密钥的内容需要逐项复核。
         #   那里本来就写着大量**故意的**假密钥（而且项目有测试专门断言密钥不被回显）。
         #   但**不忽略** —— 真有人把真密钥粘进测试里，它仍会以 WARN 出现在报告里等人看。
-        is_test_scope = rel.startswith("tests/") or path.name in {"smoke_test.py", "conftest.py"}
+        is_test_scope = rel.startswith(("tests/", "desktop/test/"))
         for label, pattern in SECRET_PATTERNS:
             for m in pattern.finditer(text):
                 line_no = text[: m.start()].count("\n") + 1
@@ -275,6 +281,7 @@ def main() -> int:
     parser.add_argument("--root", default=".", help="要检查的目录（默认当前目录）")
     parser.add_argument("--name", action="append", default=[],
                         help="追加个人标识关键词（可多次）。命中即 BLOCKER —— 这是你亲口声明的真名/账号名")
+    parser.add_argument("--staged", action="store_true", help="只检查下一次提交所用的 Git 暂存区")
     parser.add_argument("--json", action="store_true", help="以 JSON 输出")
     args = parser.parse_args()
 
@@ -300,7 +307,7 @@ def main() -> int:
             for item in result["blockers"]:
                 print("   -", item)
         else:
-            print("[OK] 没有 BLOCKER：没有会被上传的密钥 / 运行期数据 / 个人截图目录")
+            print("[OK] 未发现命中阻断规则的内容，请继续核对警告和文件清单")
         print()
         if result["warns"]:
             print(f"[?] WARN（{len(result['warns'])} 项，需要人工确认）：")

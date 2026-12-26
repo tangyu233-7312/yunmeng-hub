@@ -1,5 +1,3 @@
-"""Independent business rules; see docs/测试计划.md for risk and scope."""
-
 from __future__ import annotations
 
 
@@ -148,3 +146,11 @@ def test_summary_cost_reflects_custom_prompt_and_output_budget():
         {"mode": "table", "max_chars": 3000}, history, 1, 8
     )
     assert 0 < custom < normal < larger
+
+def test_unanswered_user_inputs_share_the_next_completed_round():
+    history = [_Msg(i, role, f"消息{i}") for i, role in enumerate(
+        ("user", "user", "assistant", "user", "assistant", "user"), 1
+    )]
+    assert summary_mod.count_rounds(history) == 2
+    assert summary_mod.block_messages(history, 1, 1) == history[:3]
+    assert summary_mod.block_messages(history, 2, 2) == history[3:5]

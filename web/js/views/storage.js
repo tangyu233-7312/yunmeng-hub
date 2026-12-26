@@ -83,16 +83,18 @@ async function renderRoute(root, signal) {
     <div class="page-head">
       <div>
         <h1>存储设置</h1>
-        <div class="sub">决定数据存在哪里：一个本机文件（SQLite），或你已有的 MySQL。</div>
+        <div class="sub">选择本机文件（SQLite）或连接已有的 MySQL 数据库。</div>
       </div>
     </div>
+    <section class="panel storage-form">
     ${bodyHTML(state)}
     <div class="page-actions" style="margin-top:12px">
       <button class="btn" id="btn-save">保存</button>
       <button class="btn sec" id="btn-test">测试连接</button>
       <span class="spacer"></span>
       <span id="storage-status" class="small faint"></span>
-    </div>`,
+    </div>
+    </section>`,
   );
   bind(root, state, {
     onSaved: () => renderRoute(root, viewSignal?.signal),

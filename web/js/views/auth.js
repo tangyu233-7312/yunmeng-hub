@@ -8,36 +8,24 @@ import { $, mount, toastErr, toastOk } from 'hne/ui';
 //   所以直接复用「存储设置」页那一份实现，不另写一套表单。
 import { openStorageDialog } from 'hne/storage';
 
+import { icon } from 'hne/folio';
+
 export function renderAuth(root, { onLoggedIn }) {
   mount(
     root,
     `
     <div class="auth-wrap">
+      <aside class="auth-plate" aria-label="云梦枢">
+        <div class="plate-title">
+          <img src="${$('.brand-logo').src.replace('logo-64', 'logo-256')}" alt="" width="80" height="80">
+          <div><h1>云梦枢</h1><span>交互式叙事引擎</span></div>
+        </div>
+      </aside>
       <div class="auth-box">
-        <div class="auth-brand">
-          <img class="auth-logo" src="/console/img/logo-256.png" alt="云梦枢" width="52" height="52" />
-          <div>
-            <h1>云梦枢</h1>
-            <div class="auth-brand-sub">交互式叙事引擎</div>
-          </div>
+        <div class="auth-heading">
+          <h2>欢迎回来</h2>
+          <p>登录后，继续上次的故事。</p>
         </div>
-        <div class="sub">支持自配任意大模型 API 的交互式叙事引擎</div>
-
-        <!-- ★★ 存储方式提示（用于"登录不上"时自查）
-             用户实测反馈过一件事：他切换存储方式之后拿原账号登录，界面只回
-             "用户名或密码错误"，于是第一反应是"我的账号被人改了吗"。
-             而真相是：两种存储（本机文件 / MySQL）是**两个互相独立的库** ——
-             账号都不互通，切过去就得在新库里重新注册。
-             这一块把"你现在连的是哪个库"直接写在登录页上，让那种误会不再发生。 -->
-        <div id="auth-storage-note" class="auth-storage-note hidden"></div>
-
-        <!-- ★★ 「存储设置」入口 —— **登录前**必须也能打开。
-             用户的真实困境是"登录不上，因为连错了库"：那时他还没有令牌，
-             进不去顶栏那个入口。所以按钮放在这里，且它能直接改存储。 -->
-        <div class="mt14 center">
-          <button type="button" class="ghost-btn" id="btn-storage">存储设置…</button>
-        </div>
-
         <div class="auth-tabs">
           <button data-tab="login" class="active">登录</button>
           <button data-tab="register">注册</button>
@@ -76,8 +64,10 @@ export function renderAuth(root, { onLoggedIn }) {
           <button class="btn" type="submit" style="width:100%">注册并登录</button>
         </form>
 
-        <div class="mt14 small faint center">
-          后端接口文档：<a href="/docs" target="_blank">/docs</a>
+        <div class="auth-base">
+          <div id="auth-storage-note" class="auth-storage-note hidden"></div>
+          <button type="button" class="btn link" id="btn-storage">存储设置</button>
+          <a href="/docs" target="_blank" rel="noopener">接口文档 ${icon('arrow', 13)}</a>
         </div>
       </div>
     </div>`,
@@ -87,6 +77,29 @@ export function renderAuth(root, { onLoggedIn }) {
   const tabs = root.querySelectorAll('.auth-tabs button');
   const formLogin = $('#form-login', root);
   const formRegister = $('#form-register', root);
+  for (const form of [formLogin, formRegister]) {
+    for (const input of form.querySelectorAll('input')) {
+      input.id = form.id + '-' + input.name;
+      input.closest('.field').querySelector('label').htmlFor = input.id;
+      input.required = true;
+      if (input.type !== 'password') continue;
+      const wrap = document.createElement('div');
+      wrap.className = 'auth-password';
+      input.before(wrap);
+      wrap.append(input);
+      const eye = document.createElement('button');
+      eye.type = 'button';
+      eye.setAttribute('aria-label', '显示密码');
+      eye.innerHTML = icon('eye');
+      eye.addEventListener('click', () => {
+        const reveal = input.type === 'password';
+        input.type = reveal ? 'text' : 'password';
+        eye.setAttribute('aria-label', reveal ? '隐藏密码' : '显示密码');
+        eye.innerHTML = icon(reveal ? 'hiddenEye' : 'eye');
+      });
+      wrap.append(eye);
+    }
+  }
 
   // ★★ 把"当前连的是哪个库"写在登录页上。
   //
@@ -118,7 +131,7 @@ export function renderAuth(root, { onLoggedIn }) {
       //    · **浏览器直接打开 /console/**：那个菜单**不存在**（它属于桌面壳），
       //      只能改 .env 再重启后端。
       //
-      //    ★ 我在这里犯过一次错（记在 docs/pitfalls.md §48）：
+      //    ★ 我在这里犯过一次错（记在 docs/pitfalls.md）：
       //      只在 `web/` 与 `app/` 里搜索、**漏了 `desktop/`**，于是把那个
       //      真实存在的菜单判成"不存在的入口"，还顺手删掉了桌面端的正确指引。
       //      教训：搜索范围要覆盖所有相关目录，宁可多搜一遍。
@@ -155,17 +168,11 @@ export function renderAuth(root, { onLoggedIn }) {
       //
       //   ★ 浏览器端**指向真实存在的入口**（导航里的「存储设置」），
       //     桌面壳里则指向它自己的菜单 —— 两边入口不同，说错就是指向不存在的地方
-      //     （这个错本项目犯过，见 docs/pitfalls.md §48）。
-      const howToSwitch = inDesktop
-        ? '想换存储方式？顶部菜单「数据 → 切换存储方式…」。'
-        : '想换存储方式？点下面的<b>「存储设置…」</b>按钮。';
-
-      box.innerHTML = `
-        <span class="auth-storage-tag">当前存储：${label}</span>
-        <div class="auth-storage-hint">
-          ${where}。${sharing}
-          <br>${howToSwitch}
-        </div>`;
+      //     （这个错本项目犯过，见 docs/pitfalls.md）。
+      box.innerHTML = `<details>
+        <summary>${icon('storage', 15)}当前存储 · ${label}</summary>
+        <div class="auth-storage-hint">${where}。${sharing}</div>
+      </details>`;
       box.classList.remove('hidden');
     } catch {
       /* 探不到就什么都不显示：这段只是提示，不该影响登录 */
@@ -200,7 +207,13 @@ export function renderAuth(root, { onLoggedIn }) {
       const isLogin = tab.dataset.tab === 'login';
       formLogin.classList.toggle('hidden', !isLogin);
       formRegister.classList.toggle('hidden', isLogin);
-      $(isLogin ? 'input' : 'input', isLogin ? formLogin : formRegister)?.focus();
+      $('.auth-heading h2', root).textContent = isLogin ? '欢迎回来' : '创建账号';
+      $('.auth-heading p', root).textContent = isLogin ? '登录后，继续上次的故事。' : '新账号将保存在下方选择的存储位置。';
+      for (const form of [formLogin, formRegister]) {
+        const password = form.querySelector('[name=password]');
+        if (password.type === 'text') form.querySelector('.auth-password button').click();
+      }
+      $('input', isLogin ? formLogin : formRegister)?.focus();
     });
   });
 

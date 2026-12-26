@@ -316,6 +316,7 @@ def search_memories(
     top_k: int = 5,
     session_id: int | None = None,
     kind: str | None = None,
+    terms: tuple[str, ...] = (),
 ) -> list[MemoryHit]:
     """按语义检索记忆。
 
@@ -359,6 +360,27 @@ def search_memories(
         include=["documents", "metadatas", "distances"],
     )
 
+    hits = _unpack_hits(result)
+    if not terms or not hits:
+        return hits
+
+    # 候选仍限制在相同用户、会话和类型中。复用查询向量，避免再调用一次嵌入 API。
+    filters = [{"$contains": term} for term in terms]
+    try:
+        matches = collection.query(
+            query_embeddings=[query_vector], n_results=24, where=where,
+            where_document=filters[0] if len(filters) == 1 else {"$or": filters},
+            include=["documents", "metadatas", "distances"],
+        )
+        extra = _unpack_hits(matches)
+    except Exception as exc:
+        logger.warning("词面检索不可用，保持语义检索结果 | {}", type(exc).__name__)
+        return hits
+    seen = {m.memory_id for m in hits}
+    return hits + [m for m in extra if m.memory_id not in seen]
+
+
+def _unpack_hits(result) -> list[MemoryHit]:
     # ChromaDB 的返回是「按查询分组」的，我们只发了一个查询，所以取下标 0
     ids = (result.get("ids") or [[]])[0]
     documents = (result.get("documents") or [[]])[0]

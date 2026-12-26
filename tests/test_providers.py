@@ -270,7 +270,7 @@ def test_update_with_empty_api_key_keeps_original(
 
 def test_update_api_key_replaces_it(client: TestClient, user: dict) -> None:
     created = create(client, user)
-    new_key = "sk-brand-new-key-987654321"
+    new_key = "sk-" + uuid.uuid4().hex
 
     response = client.patch(
         f"/api/v1/providers/{created['id']}",

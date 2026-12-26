@@ -172,7 +172,7 @@ class CharacterCard(Base, TimestampMixin):
     #
     #   最初 narrative_sessions.character_card_id 是 NOT NULL + ON DELETE CASCADE，
     #   而 SQLAlchemy 默认会「把子对象外键置 NULL」，直接违反非空约束 ——
-    #   删除一张已被使用的角色卡会报 IntegrityError（详见 docs/pitfalls.md 第 11 条）。
+    #   删除一张已被使用的角色卡会报 IntegrityError（详见 docs/pitfalls.md）。
     #   当时的修法是加 passive_deletes=True，让数据库的 CASCADE 生效。
     #
     #   后来这个设计被推翻了：删卡就把用户辛苦写的故事一起删掉太粗暴，

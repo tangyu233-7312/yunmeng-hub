@@ -40,7 +40,7 @@ import json
 import re
 import threading
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NamedTuple
 
 from loguru import logger
 
@@ -301,6 +301,7 @@ def _push_history(session: Any, *, reason: str) -> None:
         {
             "at": _now_iso(),
             "reason": reason,
+            "until": getattr(session, "summarized_until_message_id", None),
             "text": text,
             "from_round": int(getattr(session, "summary_from_round", 0) or 0),
             "to_round": int(getattr(session, "summary_to_round", 0) or 0),
@@ -320,6 +321,14 @@ _ROUND_HEADER_RE = re.compile(r"^（第\s*(\d+)\s*[~～-]\s*(\d+)\s*轮）\s*$",
 # ==================================================================
 #  轮数计算
 # ==================================================================
+class SummaryRow(NamedTuple):
+    """只有摘要提醒所需的历史字段，避免读取数千条正文与推理过程。"""
+
+    id: int
+    role: str
+    token_count: int | None
+
+
 def count_rounds(messages: list[Any]) -> int:
     """**完整**的轮数：一问一答都齐了才算一轮。
 
@@ -349,10 +358,14 @@ def round_index_map(messages: list[Any]) -> dict[int, int]:
     """
     index: dict[int, int] = {}
     current = 0
+    pending = False
     for message in messages:
         role = str(getattr(message, "role", "") or "").lower()
-        if role == "user":
+        if role == "user" and not pending:
             current += 1
+            pending = True
+        elif role == "assistant":
+            pending = False
         index[int(getattr(message, "id", 0) or 0)] = max(current, 1)
     return index
 
@@ -375,12 +388,10 @@ def should_merge(session: Any, total_rounds: int, *, settings: dict[str, Any] | 
     return total_rounds - covered_rounds(session) >= block
 
 
-def pending_rounds(session: Any, messages: list[Any]) -> int:
-    """还有多少轮没被总结覆盖（界面用它显示"已积累 N 轮"）。"""
-    return max(count_rounds(messages) - covered_rounds(session), 0)
-
-
-def reminder_state(session: Any, messages: list[Any], settings: dict[str, Any] | None = None) -> dict[str, Any]:
+def reminder_state(
+    session: Any, messages: list[Any], settings: dict[str, Any] | None = None,
+    *, total_rounds: int | None = None,
+) -> dict[str, Any]:
     """给界面看的"要不要提醒用户总结"状态（**不花钱**）。
 
     返回 {due, pending, rounds, from_round, to_round, cost_tokens, reason}：
@@ -388,20 +399,26 @@ def reminder_state(session: Any, messages: list[Any], settings: dict[str, Any] |
       · cost_tokens 是这次总结的**预估**消耗，如实告诉用户（我们没有点数系统）。
     """
     config = settings or load_settings(session)
-    pending = pending_rounds(session, messages)
+    total = total_rounds if total_rounds is not None else count_rounds(messages)
+    pending = max(0, total - covered_rounds(session))
     block = int(config.get("rounds") or 8)
     covered = covered_rounds(session)
     should = bool(config.get("enabled")) and pending >= block
+    # 手动总结会处理所有未覆盖的完整轮次，与横幅预估共用同一范围。
+    end = covered + (block if config.get("auto") else pending)
     return {
         "due": should,
         "pending": pending,
         "rounds": block,
         "from_round": covered + 1,
-        "to_round": covered + block,
+        "to_round": end,
         "auto": bool(config.get("auto")),
         "remind": bool(config.get("remind")),
         "mode": config.get("mode"),
-        "cost_tokens": estimate_summary_cost(config, messages, covered, covered + block),
+        "cost_tokens": estimate_summary_cost(
+            {**config, "_previous": getattr(session, "rolling_summary", "")}, messages,
+            covered + 1, end
+        ) if pending else 0,
     }
 
 
@@ -412,29 +429,63 @@ def estimate_summary_cost(
     if settings.get("mode") == MODE_COPY:
         return 0  # 照抄模式不调模型
     chunk = block_messages(messages, from_round, to_round)
-    # ★ 系统提示词的**两种来源**都要算进去：自定义提示词，或「公共约束 + 本模式指令」。
-    #   以前只算公共约束那一段，五档模式加了各自的指令之后预估会偏小
-    #   （界面上的"预计消耗"是要用户据此决定点不点的，不能少报）。
-    custom = str(settings.get("prompt") or "").strip()
-    if custom:
-        system_chars = len(custom)
-    else:
-        mode = str(settings.get("mode") or MODE_CHARACTER)
-        system_chars = len(SUMMARIZE_SYSTEM_PROMPT) + len(
-            _MODE_INSTRUCTIONS.get(mode) or _MODE_INSTRUCTIONS[MODE_CHARACTER]
-        )
-    prompt_chars = system_chars + sum(
-        len(str(getattr(m, "content", "") or "")[:400]) for m in chunk
+    # 长会话详情只读 id、角色和缓存的 token。每条原文最多取 400 字，另算说话人和换行。
+    # 用户打开总结面板时有完整原文，可直接按实际拼接的提示词计数。
+    cached_cost = 0
+    if chunk and isinstance(chunk[0], SummaryRow):
+        cached_cost = sum(min(400, int(m.token_count or 0)) + 4 for m in chunk)
+        chunk = []
+    prompt = build_summarize_messages(
+        settings.get("_previous"), chunk, from_round=from_round, to_round=to_round,
+        mode=settings.get("mode") or MODE_CHARACTER, custom_prompt=settings.get("prompt") or "",
     )
-    old_chars = len(str(settings.get("_previous") or ""))
-    return estimate_tokens("x" * (prompt_chars + old_chars)) + int(
-        settings.get("max_chars", 2000)
-    ) // 3
+    return cached_cost + sum(estimate_tokens(m.content) for m in prompt) + int(settings.get("max_chars", 2000)) // 3
 
 
-# ==================================================================
-#  取块 / 拼提示
-# ==================================================================
+def completed_ends(messages: list[Any]) -> list[int]:
+    """已完成的每一轮以哪一条回复结束。旧存档没有保存截止 ID 时可从这里恢复。"""
+    pending = False
+    ends = []
+    for m in messages:
+        if m.role == "user":
+            pending = True
+        elif m.role == "assistant" and pending:
+            ends.append(m.id)
+            pending = False
+    return ends
+
+
+def _end_for_version(version: dict, messages: list[Any]) -> int | None:
+    if "until" in version:
+        return version["until"]
+    ends = completed_ends(messages)
+    n = int(version.get("to_round") or 0)
+    return ends[n - 1] if 0 < n <= len(ends) else None
+
+
+def clip_history(session: Any, prefix: list[Any], mapping: dict[int, int] | None = None) -> None:
+    """只保留分叉/撤回点之前的有效摘要，新线使用自己的消息 ID。"""
+    ids = mapping if mapping is not None else {m.id: m.id for m in prefix}
+    rounds = count_rounds(prefix)
+    versions = load_history(session)
+    if session.rolling_summary:
+        versions.append({
+            "text": session.rolling_summary, "from_round": session.summary_from_round,
+            "to_round": session.summary_to_round, "until": session.summarized_until_message_id,
+        })
+    valid = []
+    for item in versions:
+        last = _end_for_version(item, prefix)
+        if last in ids and int(item.get("to_round") or 0) <= rounds:
+            valid.append({**item, "until": ids[last]})
+    current = valid.pop() if valid else {}
+    session.rolling_summary = current.get("text")
+    session.summary_from_round = current.get("from_round")
+    session.summary_to_round = current.get("to_round")
+    session.summarized_until_message_id = current.get("until")
+    session.summary_history_json = json.dumps(valid, ensure_ascii=False) if valid else None
+
+
 def block_messages(
     messages: list[Any], start_round: int, end_round: int
 ) -> list[Any]:
@@ -642,6 +693,7 @@ def append_dropped(session: Any, dropped: list[Any], messages: list[Any]) -> boo
     last_round = index.get(int(getattr(last, "id", 0) or 0), 0)
     from_round = int(getattr(session, "summary_from_round", 0) or 0) or 1
     to_round = max(int(getattr(session, "summary_to_round", 0) or 0), last_round)
+    _push_history(session, reason="budget")
     session.rolling_summary = f"{format_label(from_round, to_round)}\n{clamp_summary(merged)}"
     session.summary_from_round = from_round
     session.summary_to_round = to_round
@@ -728,9 +780,11 @@ def _merge_locked(
     #   白花一次模型调用、内容还是空的。
     if total <= 0:
         return MergeOutcome(reason="还没有完成一轮对话（一问一答都齐了才能总结）")
+    if covered >= total:
+        return MergeOutcome(reason="没有新的完整对话可总结")
     if force:
         # 手动：把"还没被覆盖的全部轮次"一次总结掉（至少一轮）
-        to_round = max(total, covered + 1)
+        to_round = total
     else:
         if not should_merge(session, count_rounds(messages), settings=config):
             return MergeOutcome(reason="还没攒够一整块对话")
@@ -832,7 +886,7 @@ def edit_summary(session: Any, text: str, *, settings: dict[str, Any] | None = N
     return True, "总结已更新"
 
 
-def restore_previous(session: Any) -> tuple[bool, str]:
+def restore_previous(session: Any, messages: list[Any] | None = None) -> tuple[bool, str]:
     """「恢复上一次」：把最近一个历史版本换回来（当前版本进历史，可再换回去）。"""
     items = load_history(session)
     if not items:
@@ -848,6 +902,7 @@ def restore_previous(session: Any) -> tuple[bool, str]:
             {
                 "at": _now_iso(),
                 "reason": "restore",
+                "until": getattr(session, "summarized_until_message_id", None),
                 "text": current,
                 "from_round": int(getattr(session, "summary_from_round", 0) or 0),
                 "to_round": int(getattr(session, "summary_to_round", 0) or 0),
@@ -855,10 +910,9 @@ def restore_previous(session: Any) -> tuple[bool, str]:
         )
     session.summary_history_json = json.dumps(items[-HISTORY_LIMIT:], ensure_ascii=False)
     session.rolling_summary = text
-    if last.get("from_round"):
-        session.summary_from_round = int(last["from_round"])
-    if last.get("to_round"):
-        session.summary_to_round = int(last["to_round"])
+    session.summary_from_round = last.get("from_round")
+    session.summary_to_round = last.get("to_round")
+    session.summarized_until_message_id = _end_for_version(last, messages or [])
     return True, "已恢复上一次的总结"
 
 

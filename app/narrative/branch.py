@@ -47,7 +47,8 @@ from typing import Any
 
 from loguru import logger
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, undefer
+from app.narrative import summary, timeline
 
 from app.core.exceptions import BadRequestError, NotFoundError
 from app.db.models import Message, NarrativeSession
@@ -79,15 +80,6 @@ def group_id_of(session: Any) -> int | None:
     if raw:
         return int(raw)
     return int(getattr(session, "id", 0) or 0) or None
-
-
-def is_branching(session: Any) -> bool:
-    """这个会话是否**开启了分支模式**（用户自己选的，默认关）。
-
-    ★ 关闭时全站行为与加这个功能之前完全一致：没有分叉入口、没有切换器，
-      发送消息也不会多生成任何东西。这是"默认不影响现有用户"的保证。
-    """
-    return bool(getattr(session, "branch_enabled", False))
 
 
 def group_sessions(db: Session, session: NarrativeSession) -> list[NarrativeSession]:
@@ -262,6 +254,9 @@ def _copy_message(row: Message, *, session_id: int) -> Message:
     return Message(
         session_id=session_id,
         role=row.role,
+        images_json=row.images_json,
+        reasoning=row.reasoning,
+        created_at=row.created_at,
         content=row.content,
         token_count=int(row.token_count or 0),
         model_name=row.model_name,
@@ -318,6 +313,7 @@ def fork(
     history = list(
         db.scalars(
             select(Message)
+            .options(undefer(Message.checkpoint_json))
             .where(Message.session_id == source.id)
             .order_by(Message.id)
         ).all()
@@ -396,8 +392,14 @@ def fork(
     # 先 flush 拿到新线的主键，消息才能挂上去
     db.flush()
 
-    for row in prefix:
-        db.add(_copy_message(row, session_id=twin.id))
+    copies = [_copy_message(row, session_id=twin.id) for row in prefix]
+    db.add_all(copies)
+    db.flush()
+    mapping = {old.id: new.id for old, new in zip(prefix, copies)}
+    for old, new in zip(prefix, copies):
+        new.checkpoint_json = timeline.remap(old.checkpoint_json, mapping)
+    summary.clip_history(twin, prefix, mapping)
+    timeline.restore_state(db, twin, copies[-1].checkpoint_json)
 
     # 主线自己也要登记进组（可能它是迁移前建的、branch_group_id 还是 NULL）
     if source.branch_group_id is None:
@@ -412,7 +414,7 @@ def fork(
 
     # 记忆迁移的结果要能如实上报（失败也不影响分叉本身，见 memory 模块的降级约定）
     copied, memory_note = copy_memories(
-        user_id=user_id, from_session_id=source.id, to_session_id=twin.id
+        user_id=user_id, from_session_id=source.id, to_session_id=twin.id, mapping=mapping
     )
     logger.info(
         "分叉世界线 | user_id={} from={} to={} index={} 复制消息={} 复制记忆={}",
@@ -426,7 +428,7 @@ def fork(
     return twin, memory_note
 
 
-def copy_memories(*, user_id: int, from_session_id: int, to_session_id: int) -> tuple[int, str]:
+def copy_memories(*, user_id: int, from_session_id: int, to_session_id: int, mapping: dict[int, int]) -> tuple[int, str]:
     """把主线的长期记忆复制给新线（按 session_id 改写元数据）。
 
     ★ 为什么这一步需要存在：
@@ -464,6 +466,12 @@ def copy_memories(*, user_id: int, from_session_id: int, to_session_id: int) -> 
         records: list[chroma.MemoryRecord] = []
         for offset, (text, meta) in enumerate(zip(documents, metadatas)):
             meta = dict(meta or {})
+            if meta.get("kind") != "fact":
+                # 自动记忆必须来自两条均已复制的消息。手写事实没有来源消息。
+                if any(meta.get(k) not in mapping for k in ("user_message_id", "assistant_message_id")):
+                    continue
+                for key in ("user_message_id", "assistant_message_id"):
+                    meta[key] = mapping[meta[key]]
             old_id = str(ids[offset]) if offset < len(ids) and ids[offset] else ""
             # 新记忆 ID 必须换一个：ChromaDB 的 upsert 按 ID 覆盖，
             # 沿用旧 ID 会把主线那条记忆**原地改成新线的**（等于偷走主线的记忆）。
@@ -483,6 +491,8 @@ def copy_memories(*, user_id: int, from_session_id: int, to_session_id: int) -> 
                     extra=extra,
                 )
             )
+        if not records:
+            return 0, "分叉点前还没有自动记忆。"
         chroma.add_memories(user_id, records)
         return len(records), (
             f"已把分叉点之前的 {len(records)} 条长期记忆复制到新世界线（此后的记忆两条线各记各的）。"
@@ -519,5 +529,3 @@ def rename_line(
     db.commit()
     db.refresh(session)
     return session
-
-

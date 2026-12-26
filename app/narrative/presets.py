@@ -647,7 +647,7 @@ def _extension_notes(extensions: Any) -> list[str]:
     ★ 只报**我们确实没有能力跑**的部分，并且把体积写出来：
       体积是"这份预设有多少东西没生效"的最直观刻度。
     ★ 不解释它们"干什么用"：那是酒馆的语义，我们没解析过，替它解释就是猜
-      （本项目在 pitfalls.md §23 吃过"按字面猜语义"的亏）。
+      （本项目在 pitfalls.md 吃过"按字面猜语义"的亏）。
     """
     if not isinstance(extensions, dict) or not extensions:
         return []
@@ -778,7 +778,7 @@ def from_sillytavern(raw: dict[str, Any]) -> PromptPresetConfig:
         # 所以不能丢：追加到顺序末尾，保持它们在 prompts 里的相对次序。
         #
         # ★ 措辞纠错（2026-10-14）：这里原先写的是"它们靠深度注入生效"——
-        #   **那是错的**，而且正是本项目 docs/pitfalls.md §23 记过的那个坑：
+        #   **那是错的**，而且正是本项目 docs/pitfalls.md 记过的那个坑：
         #   按字段名猜语义。核对酒馆源码（1.19.0）后的真实情况是：
         #     · 深度注入的判据只有一个：`injection_position === 1`
         #       （openai.js 的 absolutePrompts 过滤 + populationInjectionPrompts）；

@@ -7,8 +7,8 @@
     PATCH  /narrative/sessions/{id}                重命名 / 归档 / 换卡换模型
     DELETE /narrative/sessions/{id}                删除（级联删消息）
     POST   /narrative/sessions/{id}/messages       发一条用户消息（非流式）
-    GET    /narrative/sessions/{id}/stream         发一条用户消息（SSE 流式）★
-    GET    /narrative/sessions/{id}/regenerate     重新生成最后一条回复（SSE 流式）
+    POST   /narrative/sessions/{id}/stream         发一条用户消息（SSE 流式）★
+    POST   /narrative/sessions/{id}/regenerate     重新生成最后一条回复（SSE 流式）
     PATCH  /narrative/sessions/{id}/messages/{mid} 编辑你说过的一句话（删掉其后内容）
     POST   /narrative/sessions/{id}/messages/{mid}/retract  撤回最后一轮
     GET    /narrative/sessions/{id}/memories        查看这个会话的长期记忆（3.9）
@@ -16,23 +16,8 @@
     DELETE /narrative/sessions/{id}/memories        清空这个会话的长期记忆（3.9）
     DELETE /narrative/memories                      清空我的全部长期记忆（3.9）
 
-==================== 为什么流式接口用 GET？====================
-浏览器原生的 EventSource 只支持 GET。虽然本项目前端改用 fetch + 流式读取
-（因为 EventSource **无法自定义请求头**，只能把 JWT 塞进 URL，
-那会把令牌写进服务器日志与浏览器历史，是明确的安全隐患），
-但保留 GET 形态让 `curl "…/stream?content=你好"` 就能直接调通，
-调试与答辩演示都方便得多。
-
-代价是消息正文要放在查询串里（受 URL 长度限制，本项目限制 2 万字符），
-且请求体不会被记录到访问日志里 —— 对"用户自己打给模型的短句"来说可以接受。
-
-==================== 这个模块里唯一一个 async def ====================
-SSE 端点必须是 async def，而本项目的数据库是**同步** SQLAlchemy。
-红线：async def 里禁止直接查数据库，否则会卡住整个事件循环。
-所以这里的做法是：
-    · 先在线程池里做认证后的会话校验（失败直接返回 JSON 404/400，前端好处理）
-    · 再用 run_in_threadpool 逐步驱动同步生成器（engine.stream_reply）
-这样既拿到了流式输出的体验，又不用引入异步 ORM 的复杂度。
+流式请求由浏览器通过 POST 发送正文，兼容 GET 仅供旧客户端使用。
+发送前取得会话写入权。异步 SSE 生成器在线程池中推进同步模型调用。
 """
 
 from __future__ import annotations
@@ -41,7 +26,8 @@ import json
 from collections.abc import AsyncIterator
 from typing import Annotated
 
-from fastapi import APIRouter, Query, Request, status
+from fastapi import APIRouter, Depends, Header, Query, Request, status
+from sqlalchemy import func, select
 from fastapi.responses import StreamingResponse
 from loguru import logger
 from sqlalchemy.orm import Session
@@ -69,6 +55,7 @@ from app.schemas.narrative import (
     MemoryListOut,
     MessageCreate,
     MessageEditResult,
+    MessageSearch,
     MessageUpdate,
     PromptInfo,
     RetractResult,
@@ -94,6 +81,23 @@ from app.narrative import streaming
 from app.services import plugin_service
 
 router = APIRouter()
+
+
+def _reserve(session_id: int, db: DbSession, current_user: CurrentUser, request: Request):
+    """先校验归属，再原子占位。请求依赖在流关闭、启动失败或取消时释放。"""
+    session_service.get_owned_session(db, current_user.id, session_id)
+    generating = request.url.path.endswith(("/stream", "/regenerate", "/messages", "/rewrite"))
+    rs = streaming.register(session_id, "写入对话" if generating else "更新存档")
+    try:
+        yield rs
+    finally:
+        rs.finished.set()
+        streaming.unregister(rs)
+
+
+Reservation = Annotated[streaming.RunningGeneration, Depends(_reserve, scope="request")]
+RequestKey = Annotated[str | None, Header(alias="Idempotency-Key", min_length=1, max_length=80)]
+
 
 # ==================================================================
 #  SSE 事件拼装
@@ -221,11 +225,13 @@ def _prompt_preview(db: Session, session) -> PromptInfo:
     # ★ 被「剧情总结」覆盖的那一块**不会**逐条发给模型（它们由前情提要代表），
     #   所以预览也必须把它们去掉 —— 否则预览里能看到、真实请求里没有，
     #   又是一次"预览与实际不一致"。
+    visible_ids = {m.id for m in history}
     history = summary_mod.filter_uncovered(session, history)
     # ★ 预设也要一起带上：不带的话预览会显示"内置装配"，
     #   而真正发请求时用的是预设 —— 又是一次"预览与实际不一致"。
     preset_row, preset_config = engine.resolve_preset(db, session)
     built = engine.build_session_prompt(
+        visible_ids=visible_ids,
         user_id=session.user_id,
         session_id=session.id,
         card=card,
@@ -301,8 +307,62 @@ def get_session(
     return ApiResponse.ok(detail)
 
 
+@router.get("/sessions/{session_id}/prompt", summary="按需查看当前提示词")
+def preview_prompt(session_id: int, db: DbSession, current_user: CurrentUser) -> ApiResponse[PromptInfo]:
+    session = session_service.get_owned_session(db, current_user.id, session_id)
+    return ApiResponse.ok(_prompt_preview(db, session))
+
+
+@router.post("/sessions/{session_id}/messages/search", summary="在当前会话内查找消息原文")
+def search_messages(
+    session_id: int, payload: MessageSearch, db: DbSession, current_user: CurrentUser
+) -> ApiResponse[dict]:
+    """按消息从新到旧返回片段，不检索译文、思考过程、系统消息和附件。"""
+    session_service.get_owned_session(db, current_user.id, session_id)
+    # SQLite 和 MySQL 的 instr 都按字符返回 1 起算的位置，% 和 _ 没有特殊含义。
+    position = func.instr(Message.content, payload.query)
+    stmt = select(Message.id, Message.role, Message.content, position).where(
+        Message.session_id == session_id,
+        Message.role.in_(("user", "assistant")),
+        position > 0,
+    )
+    if payload.before_id is not None:
+        stmt = stmt.where(Message.id < payload.before_id)
+    limit = 20
+    rows = db.execute(stmt.order_by(Message.id.desc()).limit(limit + 1)).all()
+    items = []
+    for mid, role, content, found in rows[:limit]:
+        start = found - 1
+        end = start + len(payload.query)
+        items.append({
+            "id": mid,
+            "role": role,
+            "left": ("…" if start > 56 else "") + content[max(0, start - 56):start],
+            "match": content[start:end],
+            "right": content[end:end + 72] + ("…" if len(content) > end + 72 else ""),
+        })
+    return ApiResponse.ok({"items": items, "has_more": len(rows) > limit})
+
+
+@router.get("/sessions/{session_id}/messages", summary="从指定消息向前翻页")
+def earlier_messages(
+    session_id: int, db: DbSession, current_user: CurrentUser,
+    before_id: int = Query(gt=0), limit: int = Query(default=40, ge=1, le=200),
+) -> ApiResponse[dict]:
+    session_service.get_owned_session(db, current_user.id, session_id)
+    rows = list(db.scalars(
+        select(Message).where(Message.session_id == session_id, Message.id < before_id)
+        .order_by(Message.id.desc()).limit(limit + 1)
+    ))
+    return ApiResponse.ok({
+        "items": [session_service.serialize_message(m) for m in reversed(rows[:limit])],
+        "has_more": len(rows) > limit,
+    })
+
+
 @router.patch(
     "/sessions/{session_id}",
+    dependencies=[Depends(_reserve, scope="request")],
     summary="修改会话",
     response_model=ApiResponse[SessionDetail],
 )
@@ -332,6 +392,7 @@ def update_session(
 
 @router.delete(
     "/sessions/{session_id}",
+    dependencies=[Depends(_reserve, scope="request")],
     summary="删除会话",
     response_model=ApiResponse[dict],
 )
@@ -545,6 +606,7 @@ def get_memory_summary(
 
 @router.patch(
     "/sessions/{session_id}/memory-summary",
+    dependencies=[Depends(_reserve, scope="request")],
     summary="保存记忆总结设置 / 编辑总结正文",
     response_model=ApiResponse[dict],
 )
@@ -841,6 +903,7 @@ def put_memory_anchors(
 
 @router.post(
     "/sessions/{session_id}/memory-summary/run",
+    dependencies=[Depends(_reserve, scope="request")],
     summary="立即总结（用户手动触发，会消耗一次模型调用）",
     response_model=ApiResponse[dict],
 )
@@ -900,6 +963,7 @@ def run_memory_summary(
 
 @router.post(
     "/sessions/{session_id}/memory-summary/restore",
+    dependencies=[Depends(_reserve, scope="request")],
     summary="恢复上一次的总结",
     response_model=ApiResponse[dict],
 )
@@ -908,7 +972,7 @@ def restore_memory_summary(
 ) -> ApiResponse[dict]:
     """把最近一个历史版本换回来（再把当前版本压回历史，所以可以来回切）。"""
     session = session_service.get_owned_session(db, current_user.id, session_id)
-    ok, message = summary_mod.restore_previous(session)
+    ok, message = summary_mod.restore_previous(session, engine.load_history(db, session.id))
     if not ok:
         raise BadRequestError(message)
     db.commit()
@@ -921,6 +985,7 @@ def restore_memory_summary(
 # ==================================================================
 @router.patch(
     "/sessions/{session_id}/state",
+    dependencies=[Depends(_reserve, scope="request")],
     summary="手动纠正这个会话的状态",
     response_model=ApiResponse[dict],
 )
@@ -944,6 +1009,7 @@ def update_session_state(
     state, notes = state_mod.normalize(payload.state, previous, schema)
     state = state_mod.ensure_shape(state, schema)
     state_mod.save_state(session, state)
+    session.timeline_warning = None
     db.commit()
     logger.info(
         "手动纠正状态 | user_id={} session_id={} fields={}",
@@ -971,6 +1037,8 @@ def send_message(
     payload: MessageCreate,
     db: DbSession,
     current_user: CurrentUser,
+    reservation: Reservation,
+    request_key: RequestKey = None,
 ) -> ApiResponse[SendResult]:
     """发一条用户消息，等模型生成完整回复后一起返回。
 
@@ -978,10 +1046,10 @@ def send_message(
       时用户打的那段话不会跟着消失 —— 这与聊天软件的直觉一致。
       失败时会返回 4xx/502，但消息还在，刷新页面能看到。
 
-    想要"边生成边显示"的打字机效果，请用 `GET …/stream`。
+    想要"边生成边显示"的打字机效果，请用 `POST …/stream`。
     """
     session = session_service.get_owned_session(db, current_user.id, session_id)
-    user_message = engine.save_user_message(db, session, payload.content)
+    user_message = engine.save_user_message(db, session, payload.content, request_key=request_key)
     assistant, result, turn = engine.reply(db, session, user_message)
 
     return ApiResponse.ok(
@@ -1003,7 +1071,7 @@ def send_message(
 # ==================================================================
 #: 流式回复的两种模式：
 #:   send        用户刚打了一句话（已在流开始前落库）→ 直接生成回复
-#:   regenerate  重新生成 → 生成前要先删掉上一次的回复（含失败留下的半截）
+#:   regenerate  重新生成或编辑重写 → 新回复成功后才替换原剧情
 STREAM_SEND = "send"
 STREAM_REGENERATE = "regenerate"
 
@@ -1065,180 +1133,113 @@ def _sse_stream_response(
     mode: str,
     request_label: str,
     user_id: int,
-    delete_inclusive: bool = False,
-    delete_from_id: int | None = None,
+    rs: streaming.RunningGeneration,
+    replacement: str | None = None,
 ) -> StreamingResponse:
-    """把「同步生成器 → SSE 报文」这段架子抽出来，供发消息与重新生成共用。
-
-    ★ 为什么要把用户消息 id 当成参数传进来，而不是在这里落库？
-      落库必须在**流开始之前**完成（失败要能返回 JSON 404/400，而不是塞进流里），
-      所以调用方先在线程池里做完校验与落库，这里只负责推流。
-
-    ★ `user_message_id` 的含义是「拿哪条消息当**本次提问**喂给模型」，
-      它必须是 user 消息 —— 这个不变量以前是隐含的，结果踩了坑（见下）。
-
-    ★ `delete_from_id`：从哪条消息开始删。默认与 user_message_id 相同。
-      为什么需要它单独存在（真实 bug）：
-        「重新生成某条**角色回复**」时，待删除的是那条 **assistant** 回复，
-        而用来提问的是它**前面那条 user 消息** —— 两者不是同一条。
-        老代码把 assistant 回复的 id 同时当成"删除锚点"和"提问内容"，
-        于是把一条**刚从库里删掉的角色回复**当作"用户说的话"喂给了模型，
-        生成结果自然是空的 / 报错（前端表现为"点重新生成没反应"）。
-
-    ★ delete_inclusive 只对 regenerate 有意义：
-      True  → 连 delete_from_id 这一条也删掉（用户点了某条**中间**的回复）
-      False → 只删它之后的内容（用最后一条回复重新生成时，那条回复正是待替换的）
-
-    两者必须区分开：写测试时就是因为没区分，
-    导致"重新生成最后一条"把用户那句话一起删了（断言当场抓到）。
-
-    ★ 生成器里为什么必须用 session_scope() 自己开 session？
-      响应开始后，请求级依赖 db 的生命周期不再可靠（详见文件顶部说明）。
-    """
-
+    """普通发送和候选重写共用 SSE 封装，预先取得的占位由请求依赖释放。"""
     async def event_stream() -> AsyncIterator[str]:
-        # 告诉浏览器自动重连的等待时间（本项目不依赖自动重连，写上无害）
         yield "retry: 3000\n\n"
+        with session_scope() as stream_db:
+            session = stream_db.get(NarrativeSession, session_id)
+            if session is None or session.user_id != user_id:
+                # 极端情况：用户在流开始前刚好把会话删了
+                yield sse_event(
+                    "error",
+                    {
+                        "code": "NOT_FOUND",
+                        "message": "会话不存在",
+                        "status": 404,
+                        "detail": {"session_id": session_id},
+                        "request_id": get_request_id(),
+                    },
+                )
+                return
 
-        # ★ 生成期间在登记表里占一个位：界面据此显示"AI 正在写…"，
-        #   也拦住"同一个会话两轮同时写"（互相插队会写出两条针对同一句话的回复）。
-        try:
-            rs = streaming.register(session_id, request_label)
-        except AppException as exc:
-            # 竞态：上一个请求刚登记、前端的预检查没拦住。如实发一条 error 事件。
-            yield sse_event("error", error_event_payload(exc))
-            return
+            user_message = stream_db.get(Message, user_message_id)
+            if user_message is None or user_message.session_id != session_id or user_message.role != "user":
+                yield sse_event(
+                    "error",
+                    {
+                        "code": "INTERNAL_ERROR",
+                        "message": "刚保存的用户消息找不到了",
+                        "status": 500,
+                        "detail": {"message_id": user_message_id},
+                        "request_id": get_request_id(),
+                    },
+                )
+                return
 
-        try:
-            with session_scope() as stream_db:
-                session = stream_db.get(NarrativeSession, session_id)
-                if session is None:
-                    # 极端情况：用户在流开始前刚好把会话删了
-                    yield sse_event(
-                        "error",
-                        {
-                            "code": "NOT_FOUND",
-                            "message": "会话不存在",
-                            "status": 404,
-                            "detail": {"session_id": session_id},
-                            "request_id": get_request_id(),
-                        },
-                    )
-                    return
+            generator = engine.stream_reply(
+                stream_db, session, user_message, regenerate=mode == STREAM_REGENERATE,
+                replacement=replacement,
+            )
+            # ★ 逐字记下"已经推送给用户"的正文：中途断开时，就靠它把用户
+            #   已经看到的那段字存下来（见下面的异常分支）。
+            #   只记正文 delta —— 思考过程（reason）不是他眼里的回复内容。
+            # ★ 逐字记下"已经推送给用户"的正文与思考过程：中途断开时，就靠它们
+            #   把用户已经看到的东西存下来（见下面的异常分支）。
+            sent: list[str] = []
+            thought: list[str] = []
 
-                user_message = stream_db.get(Message, user_message_id)
-                if user_message is None:
-                    yield sse_event(
-                        "error",
-                        {
-                            "code": "INTERNAL_ERROR",
-                            "message": "刚保存的用户消息找不到了",
-                            "status": 500,
-                            "detail": {"message_id": user_message_id},
-                            "request_id": get_request_id(),
-                        },
-                    )
-                    return
-
+            # ==================== ★ 断开 = 中止，但**一个字都不许丢** ====================
+            # 这个 try 必须包住**整个循环**（包括那个 await），不能只包住 yield：
+            #   用户切页面/切会话时，取消**多半落在 `await run_in_threadpool(...)`
+            #   那一行**（模型正在思考、还没吐下一个字）。旧代码只在 yield 外面
+            #   兜异常，于是这种取消根本没人管 —— 生成器不被关闭、已写出来的
+            #   那段字既不落库也不标注，用户回来只看到"自己那句话孤零零摆着"。
+            #   （用户 2026-10-13 反馈的故障，就是这么来的。）
+            try:
+                while True:
+                    # ★ 同步生成器必须在**线程池**里推进：
+                    #   直接 next() 会把"等模型吐字"的这段时间用在事件循环上，
+                    #   整个服务在此期间无法处理任何其它请求。
+                    step = await run_in_threadpool(_advance, rs, generator)
+                    if step is None:
+                        break
+                    event, data = step
+                    if event == "delta":
+                        sent.append(str((data or {}).get("delta") or ""))
+                    elif event == "reason":
+                        # 思考过程也一起记：断开时它同样要落库（用户 2026-10-13 要求：
+                        # "思考模式要不要一起像正文输出一样加一个回复中断呢？" —— 要）
+                        thought.append(str((data or {}).get("delta") or ""))
+                    yield sse_event(event, data)
+                    if event == "error":
+                        # 错误已经如实发出去了，这里结束流（生成器也已被关闭）
+                        break
+            except BaseException as exc:  # noqa: BLE001
+                logger.info(
+                    "SSE 连接中断：中止这一轮 | {} | session_id={} | {}",
+                    request_label,
+                    session_id,
+                    exc,
+                )
+                # ① 先让上游停下来（没生成的部分不用付钱）。尽力而为即可：
+                #    此刻线程池里可能还有一步 next() 在跑，close() 会抛
+                #    "generator already executing" —— 那也只是晚一点释放连接，
+                #    绝不能因此影响下面②的落库。
+                streaming.close_generator(generator)
+                # ② **自己**把已经推送给用户的那段字存下来。
+                #    ★ 为什么不交给生成器的收尾（`_keep_partial`）：那条路要跨
+                #      "请求任务 / 线程池 / GC" 碰同一个 Session，真实断线复现里
+                #      撞出了 `ObjectDereferencedError`（对象被 GC 掉），
+                #      用户已经看到的字照样丢。这里用**自己的新 session**，没有竞态。
+                #    ★ 必须**同步**做：任务此刻正在被取消，任何 await 都会立刻抛
+                #      CancelledError —— 那一等就又是"什么都没有"了。
+                #      代价是短暂占用事件循环（一次 INSERT + UPDATE），可以接受。
                 if mode == STREAM_REGENERATE:
-                    # ★ 重新生成：先把被替换的那条回复**及其之后的内容**删掉，再生成。
-                    #
-                    #   为什么连它自己一起删（inclusive=True）？
-                    #     不删它的话，新回复会追加在它后面 —— 于是历史里出现
-                    #     "两条针对同一句话的回复"，模型下次会以为自己在自言自语。
-                    #     （这个 bug 是写测试时抓到的，不是推理出来的。）
-                    #
-                    #   为什么删除放在流里、而不是流开始前？
-                    #     放前面就会"删了但生成失败"，用户连旧回复都没了；
-                    #     放这里至少保证删完立刻接着生成，失败也能再点一次。
-                    removed = session_service.delete_messages_from(
-                        stream_db,
-                        session,
-                        after_message_id=(
-                            delete_from_id
-                            if delete_from_id is not None
-                            else user_message.id
-                        ),
-                        inclusive=delete_inclusive,
-                    )
-                    if removed:
-                        logger.info(
-                            "重新生成：已清除被替换的 {} 条内容 | session_id={}",
-                            removed,
-                            session_id,
-                        )
-
-                generator = engine.stream_reply(stream_db, session, user_message)
-                # ★ 逐字记下"已经推送给用户"的正文：中途断开时，就靠它把用户
-                #   已经看到的那段字存下来（见下面的异常分支）。
-                #   只记正文 delta —— 思考过程（reason）不是他眼里的回复内容。
-                # ★ 逐字记下"已经推送给用户"的正文与思考过程：中途断开时，就靠它们
-                #   把用户已经看到的东西存下来（见下面的异常分支）。
-                sent: list[str] = []
-                thought: list[str] = []
-
-                # ==================== ★ 断开 = 中止，但**一个字都不许丢** ====================
-                # 这个 try 必须包住**整个循环**（包括那个 await），不能只包住 yield：
-                #   用户切页面/切会话时，取消**多半落在 `await run_in_threadpool(...)`
-                #   那一行**（模型正在思考、还没吐下一个字）。旧代码只在 yield 外面
-                #   兜异常，于是这种取消根本没人管 —— 生成器不被关闭、已写出来的
-                #   那段字既不落库也不标注，用户回来只看到"自己那句话孤零零摆着"。
-                #   （用户 2026-10-13 反馈的故障，就是这么来的。）
-                try:
-                    while True:
-                        # ★ 同步生成器必须在**线程池**里推进：
-                        #   直接 next() 会把"等模型吐字"的这段时间用在事件循环上，
-                        #   整个服务在此期间无法处理任何其它请求。
-                        step = await run_in_threadpool(_advance, rs, generator)
-                        if step is None:
-                            break
-                        event, data = step
-                        if event == "delta":
-                            sent.append(str((data or {}).get("delta") or ""))
-                        elif event == "reason":
-                            # 思考过程也一起记：断开时它同样要落库（用户 2026-10-13 要求：
-                            # "思考模式要不要一起像正文输出一样加一个回复中断呢？" —— 要）
-                            thought.append(str((data or {}).get("delta") or ""))
-                        yield sse_event(event, data)
-                        if event == "error":
-                            # 错误已经如实发出去了，这里结束流（生成器也已被关闭）
-                            break
-                except BaseException as exc:  # noqa: BLE001
-                    logger.info(
-                        "SSE 连接中断：中止这一轮，并保留已经写出来的部分 | {} | session_id={} | {}",
-                        request_label,
-                        session_id,
-                        exc,
-                    )
-                    # ① 先让上游停下来（没生成的部分不用付钱）。尽力而为即可：
-                    #    此刻线程池里可能还有一步 next() 在跑，close() 会抛
-                    #    "generator already executing" —— 那也只是晚一点释放连接，
-                    #    绝不能因此影响下面②的落库。
-                    streaming.close_generator(generator)
-                    # ② **自己**把已经推送给用户的那段字存下来。
-                    #    ★ 为什么不交给生成器的收尾（`_keep_partial`）：那条路要跨
-                    #      "请求任务 / 线程池 / GC" 碰同一个 Session，真实断线复现里
-                    #      撞出了 `ObjectDereferencedError`（对象被 GC 掉），
-                    #      用户已经看到的字照样丢。这里用**自己的新 session**，没有竞态。
-                    #    ★ 必须**同步**做：任务此刻正在被取消，任何 await 都会立刻抛
-                    #      CancelledError —— 那一等就又是"什么都没有"了。
-                    #      代价是短暂占用事件循环（一次 INSERT + UPDATE），可以接受。
-                    _persist_interrupted_reply(
-                        user_id=user_id,
-                        session_id=session_id,
-                        text="".join(sent),
-                        reasoning_text="".join(thought),
-                    )
                     raise
+                _persist_interrupted_reply(
+                    user_id=user_id,
+                    session_id=session_id,
+                    text="".join(sent),
+                    reasoning_text="".join(thought),
+                )
+                raise
 
-            logger.info("SSE 流结束 | {} | session_id={}", request_label, session_id)
-            # 告诉浏览器/客户端这条流正常结束了（EventSource 会识别它）
-            yield "event: end\ndata: {}\n\n"
-        finally:
-            # 无论怎么结束（正常 / 中断 / 报错），都要把名额还回去：
-            # 不还的话用户下次发消息会被自己上一轮挡住（409），界面还会一直显示"正在写"。
-            rs.finished.set()
-            streaming.unregister(rs)
+        logger.info("SSE 流结束 | {} | session_id={}", request_label, session_id)
+        # 告诉浏览器/客户端这条流正常结束了（EventSource 会识别它）
+        yield "event: end\ndata: {}\n\n"
 
     return StreamingResponse(
         event_stream(),
@@ -1252,135 +1253,58 @@ def _sse_stream_response(
     )
 
 
-@router.get(
-    "/sessions/{session_id}/stream",
-    summary="发一条消息（SSE 流式）",
-    response_class=StreamingResponse,
-    responses={
-        200: {
-            "content": {"text/event-stream": {}},
-            "description": (
-                "SSE 事件流。事件类型：\n"
-                "- meta  元信息（模型名、提示词来源、上下文裁剪情况）\n"
-                "- notes 适配层为满足协议所做的参数调整\n"
-                "- reason 推理模型的思考过程增量\n"
-                "- delta 正文增量\n"
-                "- done  收尾（用量、消息 id、耗时）\n"
-                "- error 出错（★ 一定会发，不会静默断开）"
-            ),
-        }
-    },
-)
-async def stream_message(
-    request: Request,
-    session_id: int,
-    db: DbSession,
-    current_user: CurrentUser,
-    content: str = Query(..., min_length=1, max_length=20000, description="用户说的话"),
-) -> StreamingResponse:
-    """流式对话（打字机效果）。
-
-    ==================== 三层结构，各司其职 ====================
-      1. **认证 + 会话校验**（同步，线程池里完成）
-         失败直接返回 JSON 404/400 —— 此时还没开始流式输出，
-         前端能像普通请求一样处理错误，比在流里塞错误好得多。
-      2. **用户消息落库**（同步，线程池）
-         同样在流开始前完成。
-      3. **SSE 生成器**（async）
-         用 run_in_threadpool 逐步驱动同步生成器 engine.stream_reply，
-         每个片段转成一条 SSE 报文发出去。
-
-    ★ 为什么校验要放在前面而不是生成器里？
-      一旦开始 yield，HTTP 响应头就已经发出去了（200），
-      之后再想报 404 只能塞进流里，浏览器/前端处理起来麻烦得多。
-      能提前失败的一定提前失败。
-    """
-
-    # ---------- 第 1、2 步：都在线程池里跑，绝不阻塞事件循环 ----------
-    def _prepare() -> int:
-        """完成全部校验与落库，只返回用户消息 id。
-
-        ★ 为什么只返回一个 int？
-          run_in_threadpool 的每次调用都要跨线程传数据，而 SQLAlchemy 的
-          ORM 对象**不能跨线程安全使用**（session 绑定在线程上）。
-          所以这里只返回纯数字，生成器里再用自己的 session 重新取数据。
-
-        ★ 为什么第一件事就是查"这条会话是不是正在生成"：
-          后端现在允许"用户切走了、这一轮继续在后台写完"（见 streaming.py）。
-          于是他切回来再发一句时，上一轮可能还在写 —— 两轮同时写同一个会话会互相
-          插队（历史里出现两条针对同一句话的回复）。这里提前拒绝，
-          **并且是在保存用户消息之前拒绝**：注定要被拒的请求不该先在库里留一句话。
-        """
-        if streaming.is_generating(session_id):
-            raise ConflictError(
-                "这条世界线还在写上一轮的回复，等它写完再发下一条吧",
-                detail={
-                    "session_id": session_id,
-                    "generating": True,
-                    "suggestion": "上一轮在后台继续写，切走也不会丢；写完刷新就能看到",
-                },
-            )
-        session = session_service.get_owned_session(db, current_user.id, session_id)
-        user_message = engine.save_user_message(db, session, content)
-        return user_message.id
-
-    user_message_id = await run_in_threadpool(_prepare)
-
+def _start_stream(session_id, payload, db, current_user, reservation, request_key):
+    session = session_service.get_owned_session(db, current_user.id, session_id)
+    user_message = engine.save_user_message(db, session, payload.content, request_key=request_key)
     return _sse_stream_response(
-        session_id=session_id,
-        user_message_id=user_message_id,
-        mode=STREAM_SEND,
-        request_label="发送",
-        user_id=current_user.id,
+        session_id=session_id, user_message_id=user_message.id, mode=STREAM_SEND,
+        request_label="发送", user_id=current_user.id, rs=reservation,
     )
 
 
-@router.get(
-    "/sessions/{session_id}/regenerate",
-    summary="重新生成一条回复（SSE 流式）",
-    response_class=StreamingResponse,
-    responses={
-        200: {
-            "content": {"text/event-stream": {}},
-            "description": "事件类型与 …/stream 完全一致（meta / notes / reason / delta / done / error）",
-        },
-        400: {"description": "这个会话里还没有你说过的话，没有可重新生成的内容"},
-    },
-)
-async def regenerate_message(
-    session_id: int,
-    db: DbSession,
-    current_user: CurrentUser,
-    message_id: int | None = Query(
-        default=None,
-        description="重新生成哪一条回复。不传则用最后一条（中间那条会连带删掉它之后的全部内容）",
-    ),
+@router.post("/sessions/{session_id}/stream", summary="发送消息并接收 SSE", response_class=StreamingResponse)
+def stream_message(
+    session_id: int, payload: MessageCreate, db: DbSession, current_user: CurrentUser,
+    reservation: Reservation, request_key: RequestKey = None,
 ) -> StreamingResponse:
-    """重新生成：删掉选中的那条回复，用**同一句用户消息**再生成一次。
+    return _start_stream(session_id, payload, db, current_user, reservation, request_key)
 
-    ★ 与「重新发一遍」的区别：这里不会多出一条用户消息。
-      如果用「撤回 + 重发」来实现，历史里会留下两条一模一样的用户发言，
-      模型会以为自己被问了两遍。
 
-    ★ 传 message_id 时指的是**assistant 回复**那条；它**自己以及之后的内容**
-      都会被删掉再重写（后面的剧情是接着它展开的，留着会前后矛盾）。
-      不传时退回到"最后一条回复"。
-    """
+@router.get("/sessions/{session_id}/stream", deprecated=True, response_class=StreamingResponse)
+def legacy_stream_message(
+    session_id: int, db: DbSession, current_user: CurrentUser, reservation: Reservation,
+    content: str = Query(..., min_length=1, max_length=20000),
+) -> StreamingResponse:
+    if not content.strip():
+        raise BadRequestError("消息内容不能为空")
+    return _start_stream(session_id, MessageCreate(content=content), db, current_user, reservation, None)
 
-    def _prepare() -> tuple[int, int | None]:
-        """返回 (用来提问的用户消息 id, 删除起点 id | None)。
 
-        ★ 为什么要分成两个数：
-          用户点的是**角色回复**，要删的也是那条回复；
-          但这次生成该"接着哪句话往下写"，靠的是它前面那条**用户消息**。
-          老代码只有一个变量，两种含义混在了一起。
-        """
-        # 同 stream_message：上一轮还在后台写就先拒绝（否则两轮会互相插队）
-        if streaming.is_generating(session_id):
-            raise ConflictError(
-                "这条世界线还在写上一轮的回复，等它写完再重新生成吧",
-                detail={"session_id": session_id, "generating": True},
-            )
+@router.post("/sessions/{session_id}/messages/{message_id}/rewrite",
+             summary="修改用户输入并在生成成功后替换这轮对话", response_class=StreamingResponse)
+def rewrite_message(
+    session_id: int, message_id: int, payload: MessageUpdate, db: DbSession,
+    current_user: CurrentUser, reservation: Reservation,
+) -> StreamingResponse:
+    session = session_service.get_owned_session(db, current_user.id, session_id)
+    anchor = session_service.get_owned_message(db, session, message_id)
+    if anchor.role != "user":
+        raise BadRequestError("只能编辑你自己说的话")
+    return _sse_stream_response(
+        session_id=session.id, user_message_id=anchor.id, mode=STREAM_REGENERATE,
+        request_label="编辑并重写", user_id=current_user.id, rs=reservation,
+        replacement=payload.content,
+    )
+
+
+@router.get("/sessions/{session_id}/regenerate", deprecated=True, response_class=StreamingResponse)
+@router.post("/sessions/{session_id}/regenerate", summary="生成成功后替换原回复", response_class=StreamingResponse)
+async def regenerate_message(
+    session_id: int, db: DbSession, current_user: CurrentUser, reservation: Reservation,
+    message_id: int | None = Query(default=None, description="要替换的角色回复，默认最后一轮"),
+) -> StreamingResponse:
+    """仅用目标回复之前的上下文生成候选，失败时保留原来的故事。"""
+    def _prepare() -> int:
         session = session_service.get_owned_session(db, current_user.id, session_id)
         if message_id is not None:
             target = session_service.get_owned_message(db, session, message_id)
@@ -1397,7 +1321,7 @@ async def regenerate_message(
                     detail={"message_id": message_id, "suggestion": "请用「撤回」重发这一轮"},
                 )
             # 用户点的是这一条回复 → 它自己也要被替换掉（从它开始删）
-            return anchor.id, target.id
+            return anchor.id
 
         anchor = session_service.find_last_user_message(db, session.id)
         if anchor is None:
@@ -1406,9 +1330,9 @@ async def regenerate_message(
                 detail={"session_id": session_id, "suggestion": "先发一句话再试"},
             )
         # ★ 没指定时锚点是**用户消息**，删的是它之后的回复 —— 用户消息本身必须留着
-        return anchor.id, None
+        return anchor.id
 
-    prompt_id, delete_from_id = await run_in_threadpool(_prepare)
+    prompt_id = await run_in_threadpool(_prepare)
 
     return _sse_stream_response(
         session_id=session_id,
@@ -1416,8 +1340,7 @@ async def regenerate_message(
         mode=STREAM_REGENERATE,
         request_label="重新生成",
         user_id=current_user.id,
-        delete_inclusive=delete_from_id is not None,
-        delete_from_id=delete_from_id,
+        rs=reservation,
     )
 
 
@@ -1469,6 +1392,7 @@ def rename_branch_line(
 
 @router.post(
     "/sessions/{session_id}/branch/fork",
+    dependencies=[Depends(_reserve, scope="request")],
     status_code=status.HTTP_201_CREATED,
     summary="分叉出一条新的世界线（平行世界）",
     response_model=ApiResponse[BranchForkResult],
@@ -1482,7 +1406,7 @@ def fork_branch(
     """从某条角色回复分叉出一条新世界线，并返回它。
 
     ★ 新线**不含**被分叉的那条回复（复制到它之前为止），末尾是你说的那句话 ——
-      于是界面上紧接着调 `GET …/regenerate`（不传 message_id）就能让模型
+      于是界面上紧接着调 `POST …/regenerate`（不传 message_id）就能让模型
       在同一个位置上另写一条走向。复用的是现成的重新生成通路，
       所以流式、状态校验、骰点、翻译、记忆写入全都自动生效。
 
@@ -1526,6 +1450,7 @@ def get_branch(
 
 @router.post(
     "/sessions/{session_id}/messages/{message_id}/retract",
+    dependencies=[Depends(_reserve, scope="request")],
     summary="撤回（删掉这条你说的话及之后的内容）",
     response_model=ApiResponse[RetractResult],
 )
@@ -1553,6 +1478,7 @@ def retract_message(
 
 @router.patch(
     "/sessions/{session_id}/messages/{message_id}",
+    dependencies=[Depends(_reserve, scope="request")],
     summary="编辑你说过的一句话（会删掉它之后的内容）",
     response_model=ApiResponse[MessageEditResult],
 )

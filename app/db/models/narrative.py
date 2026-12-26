@@ -214,6 +214,13 @@ class NarrativeSession(Base, TimestampMixin):
     message_count: Mapped[int] = mapped_column(
         Integer, default=0, server_default=text("0"), nullable=False, comment="消息总数"
     )
+    timeline_warning: Mapped[str | None] = mapped_column(
+        String(200), nullable=True, comment="旧存档缺少状态快照时的提示",
+    )
+    reported_tokens: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0"),
+        comment="本线自启用统计以来已记录的对话模型用量（不随撤回减少）",
+    )
     total_tokens: Mapped[int] = mapped_column(
         Integer,
         default=0,

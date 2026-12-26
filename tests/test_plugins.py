@@ -869,6 +869,45 @@ def test_catalog_regex_entry_really_rewrites_the_prompt(
     assert any("**你好**" in t for t in user_msgs)
 
 
+def test_switch_palette_keeps_addons_and_respects_ownership(
+    client: TestClient, user: dict
+) -> None:
+    headers = user["headers"]
+    themes = f"{PLUGINS}/themes"
+    # 单独打开阅读偏好不应触发安装默认插件。
+    assert client.get(themes, headers=headers).json()["data"] == []
+    client.get(PLUGINS, headers=headers).raise_for_status()
+    [nebula] = client.get(themes, headers=headers).json()["data"]
+    assert nebula["enabled"] and nebula["palette"]
+    assert nebula["colors"] == ["#0b0f19", "#a78bfa", "#e8eaf2"]
+    addon = _create(
+        client, user, kind="css", name="字距",
+        config={"css": "/* :root{--bg:#000;--text:#fff} */body{letter-spacing:.02em}"},
+    )
+    rose = _create(
+        client, user, kind="css", name="月光", enabled=False,
+        config={"css": ":root { --bg: #fdf0fa; --text: #241628 }"},
+    )
+    response = client.post(f"{themes}/{rose['id']}/activate", headers=headers)
+    assert response.status_code == 200
+    choices = response.json()["data"]
+    assert {r["id"] for r in choices if r["enabled"]} == {rose["id"], addon["id"]}
+    assert {r["id"] for r in choices if r["palette"]} == {rose["id"], nebula["id"]}
+
+    other = _make_user(client)
+    try:
+        for ident, auth in ((addon["id"], headers), (nebula["id"], other["headers"])):
+            assert client.post(f"{themes}/{ident}/activate", headers=auth).status_code == 404
+    finally:
+        with session_scope() as db:
+            db.delete(db.get(User, other["id"]))
+    css = client.get(f"{PLUGINS}/theme.css", headers=headers).text
+    assert "#fdf0fa" in css and "letter-spacing:.02em" in css and "#0b0f19" not in css
+    client.post(f"{themes}/{nebula['id']}/activate", headers=headers).raise_for_status()
+    css = client.get(f"{PLUGINS}/theme.css", headers=headers).text
+    assert "#fdf0fa" not in css and "letter-spacing:.02em" in css and "#0b0f19" in css
+
+
 def test_theme_css_only_joins_enabled_css_plugins(
     client: TestClient, user: dict
 ) -> None:

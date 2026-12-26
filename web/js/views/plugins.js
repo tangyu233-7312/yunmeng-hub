@@ -6,7 +6,7 @@
        · 正则替换   —— 只作用于"发给模型的提示词"，不改数据库、不改界面显示
        · 提示词注入 —— 往系统提示词里插一段固定文本
        · CSS 主题   —— 换控制台的配色/字号
-       · 跑团骰点   —— 随机数由**后端**受控求值（不执行 JS、不用 eval），
+       · 跑团骰点   —— 随机数由<strong>后端</strong>受控求值（不执行 JS、不用 eval），
                        模型与用户都只能"请求"点数，不能自己造
      因此插件拿不到 API Key、发不出请求、读不到会话内容。
      安装来源只允许 GitHub（后端强制，前端只是提前给提示）。
@@ -16,7 +16,8 @@
      详见 cards.js 顶部那段说明。
    ============================================================ */
 
-import { api } from 'hne/api';
+import { api, session } from 'hne/api';
+import { icon, syncTheme } from 'hne/folio';
 import {
   $,
   $$,
@@ -50,9 +51,18 @@ let boundSignal = null;
 /* ==================================================================
    主题注入：把启用中的 CSS 插件应用到这个页面
    ================================================================== */
-export async function applyPluginTheme() {
+let themeRevision = 0;
+let applying = false;
+let themeUnavailable = false;
+
+export async function applyPluginTheme(follow = false) {
+  const revision = ++themeRevision;
+  const user = session.user?.id;
+  if (!user) return;
+  const current = () => revision === themeRevision && session.user?.id === user;
   try {
     const css = await api.getText('/plugins/theme.css');
+    if (!current()) return;
     let el = document.getElementById('hne-plugin-theme');
     if (!el) {
       el = document.createElement('style');
@@ -60,9 +70,101 @@ export async function applyPluginTheme() {
       document.head.appendChild(el);
     }
     el.textContent = css || '';
+    themeUnavailable = false;
+    syncTheme(follow);
   } catch {
-    /* 主题是"锦上添花"：取不到就保持默认样式，绝不能因此打断界面 */
+    if (!current()) return;
+    themeUnavailable = true;
+    syncTheme();
+    if (follow) toastErr('主题样式未能载入，请刷新页面重试。');
   }
+}
+
+window.addEventListener('hne-session-end', () => {
+  themeRevision++;
+  themeUnavailable = false;
+  document.getElementById('hne-plugin-theme')?.remove();
+});
+
+// 主配色通过独立操作互斥。插件卡片上的启用与排序保留多套样式叠加能力。
+function describeThemes(host, rows) {
+  const palettes = rows.filter(r => r.palette);
+  const enabled = rows.filter(r => r.enabled);
+  const selected = palettes.filter(r => r.enabled);
+  const follow = document.documentElement.dataset.paper === 'plugin';
+  const inDialog = host.closest('.modal');
+  const labels = list => list.map(r => r.name).join('、');
+  const extra = enabled.filter(r => !r.palette);
+  let note = '';
+  if (themeUnavailable) note = '样式未能载入，请刷新重试。';
+  else if (!follow) note = '正在使用本机配色，切换后会跟随插件。';
+  else if (selected.length > 1) note = '正在叠加 ' + labels(selected);
+  else if (!selected.length) note = '当前使用星轨';
+  if (follow && extra.length) note += (note ? ' · ' : '') + '已叠加 ' + labels(extra);
+  host.innerHTML = `<div class="theme-title">${icon('palette',17)}插件配色
+      ${inDialog ? '<button type="button" class="btn link" data-manage>管理插件 →</button>' : ''}
+    </div>
+    ${note ? `<div class="theme-current">${esc(note)}</div>` : ''}
+    <div class="theme-options">${palettes.map(r => {
+      const active = follow && !themeUnavailable && selected.length === 1 && r.enabled;
+      const colors = r.colors.filter(c => /^#[\da-f]{3}([\da-f]{3})?$/i.test(c));
+      const sample = colors.map(c => `<i style="background:${c}"></i>`).join('');
+      return `<button type="button" class="theme-choice" data-use-theme="${r.id}"
+        aria-pressed="${active}" ${active || applying ? 'disabled' : ''}>
+        ${sample ? `<span aria-hidden="true" class="theme-sample">${sample}</span>` : ''}
+        ${esc(r.name)}<span>${active ? '使用中' : '切换'}</span></button>`;
+    }).join('')}</div>
+    ${palettes.length ? '<p class="hint">切换会替换账号配色，保留独立样式。</p>' : ''}
+    ${!follow && enabled.length ? '<button type="button" class="btn link" data-follow>使用已启用的插件</button>' : ''}
+    `;
+}
+
+const refreshThemeList = new WeakMap();
+function refreshThemeLists() {
+  document.querySelectorAll('.theme-picker').forEach(host => refreshThemeList.get(host)?.());
+}
+document.addEventListener('hne-theme-change', refreshThemeLists);
+
+export async function bindThemes(host, signal) {
+  let rows;
+  try {
+    rows = await api.get('/plugins/themes', null, { signal });
+  } catch {
+    if (!signal.aborted) host.textContent = '主题列表暂不可用。';
+    return;
+  }
+  if (!host.isConnected || signal.aborted) return;
+  const repaint = () => describeThemes(host, rows);
+  refreshThemeList.set(host, repaint);
+  repaint();
+  host.onclick = async e => {
+    const btn = e.target.closest('button');
+    if (!btn || applying || signal.aborted) return;
+    if (btn.hasAttribute('data-manage')) {
+      host.closest('.modal')?.querySelector('[data-close]').click();
+      $('#nav [data-route=plugins]').click();
+      return;
+    }
+    const user = session.user?.id;
+    applying = true;
+    const restore = buttonLoading(btn, '应用中');
+    try {
+      if (btn.dataset.useTheme) {
+        rows = await api.post(`/plugins/themes/${btn.dataset.useTheme}/activate`, {});
+      }
+      if (!user || session.user?.id !== user) return;
+      await applyPluginTheme(true);
+      if (session.user?.id === user && document.body.dataset.page === 'plugins' && activeSignal && !activeSignal.signal.aborted) {
+        await renderList($('#view'), activeSignal.signal);
+      }
+    } catch (err) {
+      if (!signal.aborted) toastErr(err.toDisplay?.() || String(err));
+    } finally {
+      applying = false;
+      restore();
+      refreshThemeLists();
+    }
+  };
 }
 
 /* ==================================================================
@@ -72,6 +174,8 @@ export async function renderPlugins(root, ctx = {}) {
   activeSignal = freshViewSignal('plugins', ctx.signal);
   boundSignal = null;
   await renderList(root, activeSignal.signal);
+  // 首次进入插件页可能刚初始化账号的默认主题。同步一次，避免重启后才变色。
+  if (!ctx.signal?.aborted) await applyPluginTheme();
 }
 
 async function renderList(root, signal) {
@@ -120,7 +224,7 @@ async function renderListInner(root, signal) {
     <div class="page-head">
       <div>
         <h1>插件</h1>
-        <div class="sub">声明式小扩展：改提示词（正则替换 / 注入一段文本）或换控制台样式。</div>
+        <div class="sub">调整提示词与界面主题，管理骰点和配图功能。</div>
       </div>
       <div class="page-actions">
         <button class="btn sec" id="btn-install">从 GitHub 安装</button>
@@ -128,18 +232,21 @@ async function renderListInner(root, signal) {
       </div>
     </div>
 
-    <div class="alert info" id="plugin-note">
-      🔒 ${esc(state.note)}
-      允许的来源：<b>${esc(state.hosts.join(' / ')) || 'GitHub'}</b>。
-    </div>
+    <div class="theme-picker"></div>
+    <details class="guide" id="plugin-note">
+      <summary>只安装可信来源的插件，主题外链可能暴露 IP</summary>
+      <p>${esc(state.note.replaceAll('**', ''))}</p>
+      <p>允许的来源　<b>${esc(state.hosts.join(' / ')) || 'GitHub'}</b></p>
+    </details>
 
-    ${state.items.length ? `<div class="grid cards" data-view="plugins">${cards}</div>` : emptyState('🧩', '还没有插件', '点「新建插件」自己写一个，或从 GitHub 安装。')}
+    ${state.items.length ? `<div class="grid cards" data-view="plugins">${cards}</div>` : emptyState(icon('plugins',34), '还没有插件', '点「新建插件」自己写一个，或从 GitHub 安装。')}
 
     ${catalogHTML()}
   `,
   );
 
   if (bindSignal.aborted) return;
+  bindThemes($('.theme-picker', root), bindSignal);
   bindToolbar(root, bindSignal);
   if (boundSignal !== bindSignal) {
     boundSignal = bindSignal;
@@ -170,7 +277,7 @@ function catalogHTML() {
             (item) => `
           <div class="cc catalog-item" data-key="${esc(item.key)}">
             <div class="cc-top">
-              <div class="cc-avatar" style="background:var(--brand-soft);color:var(--catalog-accent)">✦</div>
+              <div class="cc-avatar" style="background:var(--brand-soft);color:var(--catalog-accent)">${icon('plugins', 24)}</div>
               <div class="cc-headline">
                 <div class="cc-name">${esc(item.name)}</div>
                 <div class="cc-desc">${esc(item.description)}</div>
@@ -204,7 +311,7 @@ function catalogHTML() {
       ${
         state.unsupported.length
           ? `<div class="small faint mt12">
-               以下 SillyTavern 内置扩展本项目**刻意不做**（需要执行代码或接外部服务，插件不执行第三方 JS）：
+               以下 SillyTavern 内置扩展本项目<strong>刻意不做</strong>（需要执行代码或接外部服务，插件不执行第三方 JS）：
                ${state.unsupported.map((u) => `${esc(u.name)}（${esc(u.reason)}）`).join('；')}
              </div>`
           : ''
@@ -223,7 +330,7 @@ function pluginCard(p) {
   return `
     <div class="cc" data-id="${p.id}">
       <div class="cc-top">
-        <div class="cc-avatar" style="background:var(--brand-soft);color:var(--brand)">🧩</div>
+        <div class="cc-avatar" style="background:var(--brand-soft);color:var(--brand)">${icon('plugins', 24)}</div>
         <div class="cc-headline">
           <div class="cc-name" title="${esc(p.name)}">${esc(p.name)}</div>
           <div class="cc-desc">${esc(p.description || '（没有说明）')}</div>
@@ -272,7 +379,7 @@ function bindActions(root, signal) {
         try {
           const saved = await api.post(`/plugins/catalog/${key}`, {});
           toastOk(isUpdate ? `「${saved.name}」已更新到最新` : `已添加「${saved.name}」`);
-          await applyPluginTheme();
+          await applyPluginTheme(saved.kind === 'css' && saved.enabled);
           await renderList(root, activeSignal?.signal);
         } catch (err) {
           toastErr(err.toDisplay ? err.toDisplay() : String(err));
@@ -329,7 +436,7 @@ function bindActions(root, signal) {
         });
         toastOk(`「${updated.name}」已${box.checked ? '启用' : '停用'}`);
         // CSS 插件启停后主题要立刻重算
-        await applyPluginTheme();
+        await applyPluginTheme(updated.kind === 'css' && updated.enabled);
         await renderList(root, activeSignal?.signal);
       } catch (err) {
         box.checked = !box.checked;
@@ -387,7 +494,7 @@ function configFieldsHTML(kind, config, plugin) {
     return `
       <div class="form-section">
         <div class="hint mb8">
-          按顺序对**发给模型的提示词**做正则替换（正文/历史/系统提示词都算）。
+          按顺序对<strong>发给模型的提示词</strong>做正则替换（正文/历史/系统提示词都算）。
           不改数据库、不改界面显示 —— 你在会话里看到的仍然是原话。
         </div>
         <div id="rule-box">
@@ -430,7 +537,7 @@ function configFieldsHTML(kind, config, plugin) {
     return `
       <div class="form-section">
         <div class="hint mb8">
-          ★ 大模型**没有真随机**（需要成功就写 18、需要失败就写 3），
+          ★ 大模型<strong>没有真随机</strong>（需要成功就写 18、需要失败就写 3），
           所以骰点一律由**后端**掷出：自己在输入框里写
           <span class="mono">/r 1d20+5</span>，或让模型写
           <span class="mono">&lt;roll&gt;1d20&lt;/roll&gt;</span> 请求系统掷。
@@ -479,7 +586,7 @@ function configFieldsHTML(kind, config, plugin) {
     return `
       <div class="form-section">
         <div class="alert info">
-          🎨 生图是**内置插件**：只有你自己填了图像接口与 Key 并启用后才会花钱调用。
+          🎨 生图是<strong>内置插件</strong>：只有你自己填了图像接口与 Key 并启用后才会花钱调用。
           生图 Key 与模型 Key 一样用 Fernet 加密入库，保存后只显示脱敏形式，绝不回传前端。
           不填 Key 也可以保存（本地无鉴权服务），但调用 OpenAI 这类接口会 401。
         </div>
@@ -562,7 +669,7 @@ function configFieldsHTML(kind, config, plugin) {
           <div class="hint mt8">会原样合并进请求体（可覆盖 size / quality 等）；不允许写 api_key / authorization。</div>
         </div>
         <div class="hint mt8">
-          ★ 「每轮自动配图」默认每 1 轮画一张：**每次都会消耗图像 API 的额度**。
+          ★ 「每轮自动配图」默认每 1 轮画一张：<strong>每次都会消耗图像 API 的额度</strong>。
           想省钱就把间隔调大，或改成「模型写 &lt;image&gt; 时才画」。
           新建的生图插件默认停用，填好 Key 后再到列表里打开。
         </div>
@@ -744,7 +851,7 @@ function openEditor(root, existing) {
         toastOk('插件已创建');
       }
       m.close();
-      await applyPluginTheme();
+      await applyPluginTheme(kind === 'css' && existing?.enabled !== false);
       await renderList(root, activeSignal?.signal);
     } catch (err) {
       toastErr(err.toDisplay ? err.toDisplay() : String(err));
@@ -788,7 +895,7 @@ function openInstall(root) {
         （${esc(KIND_LABEL[res.plugin.kind] || res.plugin.kind)}，${esc(res.plugin.summary)}）
         <div class="small faint">来源：${esc(res.source_url)}（${res.fetched_bytes} 字节）</div></div>`;
       toastOk(`插件「${res.plugin.name}」已安装`);
-      await applyPluginTheme();
+      await applyPluginTheme(res.plugin.kind === 'css' && res.plugin.enabled);
       await renderList(root, activeSignal?.signal);
     } catch (err) {
       box.innerHTML = `<div class="alert danger" style="white-space:pre-wrap">${esc(

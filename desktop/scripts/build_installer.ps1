@@ -10,13 +10,13 @@
   到底哪一步出了问题。缺 sidecar 就直接停下并告诉你该先跑什么。
 
   产物（都在仓库根的 release/，已被 .gitignore 忽略）：
-    · YunMengHub-Setup-0.4.0.exe   ← 双击可装的安装包
+    · YunMengHub-Setup-<版本>.exe   ← 双击可装的安装包
     · win-unpacked/            ← 安装包解出来的样子（用来核对内容，不必真装）
 
 .NOTES
   ★ 关于"没签名"：这个安装包**没有代码签名**（签名要用户自己的证书）。
     后果要说清楚：Windows SmartScreen 会拦一下，提示"未知发布者"。
-    这里不做任何绕过提示的事，也不假称已签名 —— 见 docs/handoff 的"诚实边界"。
+    安装和数据位置见 docs/桌面版安装.md。
 
 .EXAMPLE
   powershell -NoProfile -ExecutionPolicy Bypass -File desktop\scripts\build_installer.ps1
@@ -24,7 +24,7 @@
 #>
 [CmdletBinding()]
 param(
-  # 产物目录里已有东西时不清理（默认清理，避免拿到上一次的旧包）
+  # 兼容旧命令。新版始终保留其他版本的安装包和 Web 包。
   [switch]$KeepOld,
   # 跳过"必须有 sidecar"的前置检查（只用来验证配置本身，打出来的包是残的）
   [switch]$SkipBackendCheck
@@ -102,11 +102,19 @@ function Get-UrlSafeHash([string]$Text, [int]$Length = 5) {
 }
 
 function Initialize-NsisToolset {
-  $sevenZip = Join-Path $DesktopDir 'node_modules\electron-winstaller\vendor\7z.exe'
-  if (-not (Test-Path $sevenZip)) {
-    Write-Host '[!] 没找到 7z.exe（electron-winstaller 没装？），跳过工具链预置' -ForegroundColor Yellow
-    Write-Host '    若接下来打包卡在下载 NSIS 上，请先 `cd desktop; npm install`。' -ForegroundColor Yellow
-    return
+  $vendor = Join-Path $DesktopDir 'node_modules\electron-winstaller\vendor'
+  # 新版 electron-winstaller 按架构命名，7z.exe 运行时只加载同目录下的 7z.dll。
+  $sevenZip = Join-Path $vendor '7z.exe'
+  if (Test-Path -LiteralPath (Join-Path $vendor '7z-x64.exe')) {
+    $bin = Join-Path $DesktopDir 'node_modules\.cache\yunmeng-7z-x64'
+    New-Item -Path $bin -ItemType Directory -Force | Out-Null
+    foreach ($ext in 'exe','dll') {
+      Copy-Item -LiteralPath (Join-Path $vendor "7z-x64.$ext") -Destination (Join-Path $bin "7z.$ext") -Force
+    }
+    $sevenZip = Join-Path $bin '7z.exe'
+  }
+  if (-not (Test-Path -LiteralPath $sevenZip)) {
+    Fail '缺少 electron-winstaller 的解压工具' 'npm.cmd --prefix desktop ci --ignore-scripts'
   }
 
   $baseUrl = 'https://github.com/electron-userland/electron-builder-binaries/releases/download/'
@@ -191,25 +199,7 @@ if (-not (Test-Path (Join-Path $DesktopDir 'node_modules\electron-builder'))) {
 }
 Write-Host "[√] electron-builder 已安装"
 
-# Electron 的二进制是 npm 的 postinstall 下载的；npm 11 起默认不跑安装脚本，
-# 于是 node_modules/electron 里只有个路径文件、没有 dist/electron.exe。
-$ElectronExe = Join-Path $DesktopDir 'node_modules\electron\dist\electron.exe'
-if (-not (Test-Path $ElectronExe)) {
-  Fail 'Electron 二进制缺失（npm 11 默认不跑安装脚本）' `
-    'cd desktop; npm rebuild electron --foreground-scripts'
-}
-Write-Host "[√] Electron 二进制就位（$([math]::Round((Get-Item $ElectronExe).Length / 1MB, 1)) MB）"
-
-# ★ package.json 的 build.electronDist 指向的就是这份已装好的 Electron：
-#   electron-builder 默认会再去 GitHub 下一份同样的 zip（约 136MB）。
-#   本机实测那个下载只有约 0.1MB/s（4 分钟走 3.67MB），于是打包会卡在下载上。
-#   这里核对它确实存在，免得配置写错时又回退成"静默下载"。
-$electronDist = Join-Path $DesktopDir 'node_modules\electron\dist'
-$electronVersionFile = Join-Path $electronDist 'version'
-if (-not (Test-Path $electronVersionFile)) {
-  Fail "electronDist 里没有 version 文件：$electronDist" 'cd desktop; npm rebuild electron --foreground-scripts'
-}
-Write-Host "[√] electronDist 就位（Electron $((Get-Content $electronVersionFile -Raw).Trim())）"
+& (Join-Path $ScriptDir 'ensure_electron.ps1')
 
 $IconPath = Join-Path $DesktopDir 'build\icon.ico'
 if (-not (Test-Path $IconPath)) {
@@ -244,11 +234,12 @@ if (-not $HasBackend) {
   Write-Host ("[√] 打包后端就位：{0:N1} MB（{1:N0} 个文件）" -f ($backendBytes / 1MB), (Get-ChildItem $BackendDir -Recurse -File).Count)
 }
 
-# ---- 清理旧产物 ----
-if (-not $KeepOld -and (Test-Path $ReleaseDir)) {
-  # ★ 只删 release/（我们自己的输出目录）。绝不去碰仓库里其它任何目录。
-  Write-Host "[i] 清理旧产物：$ReleaseDir"
-  Remove-Item -LiteralPath $ReleaseDir -Recurse -Force
+# 永远只核验本次版本，不删除其他已交付的安装包和 Web 压缩包。
+$version = (Get-Content -LiteralPath (Join-Path $DesktopDir 'package.json') -Raw -Encoding UTF8 | ConvertFrom-Json).version
+$expected = Join-Path $ReleaseDir "YunMengHub-Setup-$version.exe"
+$backendConfig = Get-Content -LiteralPath (Join-Path $RepoRoot 'app\core\config.py') -Raw -Encoding UTF8
+if ($backendConfig -notmatch 'APP_VERSION:\s*str\s*=\s*"([^"]+)"' -or $Matches[1] -ne $version) {
+  throw '桌面壳与后端版本不一致'
 }
 
 Write-Section '准备 NSIS 工具链'
@@ -382,6 +373,7 @@ if (Test-Path $Unpacked) {
   #   "The property 'relativeOnly' cannot be found on this object"。
   $dataPatterns = @(
     @{ name = '配置文件 .env';   regex = '(^|\\)\.env(\.|$)' ; relativeOnly = $false }
+    @{ name = '存档或本地密钥'; regex = '\.(ymbackup|env|pfx|p12|key)$'; relativeOnly = $false }
     @{ name = '日志文件';        regex = '\.log$' ; relativeOnly = $false }
     # ★ 数据库文件要连 SQLite 的**边车文件**一起抓（`-wal` / `-shm`）：
     #   本项目的 SQLite 开了 WAL 模式（见 app/db/mysql.py 的 PRAGMA），
@@ -458,12 +450,10 @@ if (Test-Path $Unpacked) {
 }
 
 # ---- 安装包本体 ----
-$installer = Get-ChildItem $ReleaseDir -Filter '*.exe' -File |
-  Where-Object { $_.Name -match 'Setup|setup' } | Select-Object -First 1
-if (-not $installer) {
-  Fail "$ReleaseDir 里没有找到安装包（*.exe）"
+if (-not (Test-Path -LiteralPath $expected -PathType Leaf)) {
+  Fail "未生成当前版本的安装包 $expected" '请检查上面的构建日志'
 }
-
+$installer = Get-Item -LiteralPath $expected
 $hash = (Get-FileHash -LiteralPath $installer.FullName -Algorithm SHA256).Hash
 Write-Host ''
 Write-Host '[√] 安装包' -ForegroundColor Green

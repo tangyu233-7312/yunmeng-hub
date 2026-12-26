@@ -1,5 +1,3 @@
-"""Independent business rules; see docs/测试计划.md for risk and scope."""
-
 from __future__ import annotations
 
 import importlib.util

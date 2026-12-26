@@ -123,6 +123,8 @@ class NoCacheStaticFiles(StaticFiles):
         version = _web_version_cached(web_dir)
         try:
             html = index.read_text(encoding="utf-8").replace(WEB_VERSION_PLACEHOLDER, version)
+            # SQLite 的 CURRENT_TIMESTAMP 是 UTC。应用自行写入的活动时间仍遵循本地时钟。
+            html = html.replace("__DB_CLOCK__", "utc" if get_settings().is_sqlite else "local")
         except OSError:  # pragma: no cover - 文件被删/无权限时给可读的错误
             logger.error("前端入口页读取失败: {}", index)
             return Response("前端入口页读取失败", status_code=500, media_type="text/plain; charset=utf-8")

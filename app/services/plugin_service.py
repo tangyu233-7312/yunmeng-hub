@@ -134,17 +134,7 @@ _STAR_TILE_BRIGHT = 460
 
 
 def _starfield_css() -> str:
-    """生成 `body` 的背景声明：深空底 + 星点（三档） + 两团星云。
-
-    ★ 为什么用**代码生成**而不是手写几十行：每一层星点在 `background-image`、
-      `background-size`、`background-repeat` 三个列表里都要各占一个位置。
-      手写极容易让三个列表长度不一致 —— 那会让浏览器整条声明解析失败或错位平铺
-      （本项目真的踩过"用简写重置了 background-size"这个坑，见 §30.2c）。
-      这里三个列表由**同一份数据**生成，长度天然一致。
-    ★ 星云放在最前两层（`no-repeat` + 超大 tile，永远不会看到重复），
-      星点在后（各自 `repeat`，用不同 tile 尺寸错开，看不出规律）。
-    ★ 尺寸/透明度是**量出来的**，不是感觉：见 docs/handoff.md §30.2e 的三版对照表。
-    """
+    """三档星点各自平铺，星云不重复。统一生成各列表，确保每层的图像、尺寸和重复方式一一对应。"""
     layers: list[str] = [
         "radial-gradient(1250px 780px at 8% -12%,rgba(167,139,250,.085),transparent 60%)",
         "radial-gradient(1000px 700px at 108% 112%,rgba(0,229,255,.075),transparent 58%)",
@@ -324,16 +314,7 @@ PLUGIN_CATALOG: tuple[dict[str, Any], ...] = (
    ★ 只在本主题内使用，不进 styles.css 的 :root —— 否则其它主题都得跟着定义它。 */
 --aurora:#00e5ff;
 }
-/* 背景：深空底 + **三档星点** + 两团极弱星云（左上紫 / 右下青），全部在最底层。
-   ★ 星点用"平铺小径向渐变"实现（纯 CSS、零请求、不落 DOM、不拦截鼠标）：
-     三档各自不同 tile 尺寸（190 / 300 / 460px），叠加后看不出重复的规律感。
-   ★ 分三档是为了**层次**：小暗点铺底（24 个）、中等点（10 个）、亮点带光晕（6 个）。
-     只有一档等大的点，看着像噪点而不是星空 —— 用户两轮反馈"背景看不出变化"之后，
-     我量了像素才发现：不是没画，是**又小又稀**（145×260 的区域里只有 4~5 个灰点）。
-   ★ 尺寸/透明度是**量出来**的（见 docs/handoff.md §30.2e 三版对照）：
-     全部星点**暗于正文文字**（230），最亮的带光晕点渲染峰值约 150。
-   ★ 这片背景由 `_starfield_css()` 生成：三个列表（image/size/repeat）由同一份数据来，
-     长度天然一致（手写几十层极易让三个列表错位，浏览器会直接丢弃整条声明）。 */
+/* 星云不重复，三档星点按不同尺寸平铺，亮点保持低于正文字色的亮度。 */
 """
             + "body{" + _starfield_css() + "color:var(--text);}\n"
             + """/* 顶栏：半透明 + 底部一条极细的"紫→青"光带（全页唯一"发光"的地方） */
@@ -444,7 +425,8 @@ radial-gradient(900px 600px at 110% 110%,rgba(0,229,255,.12),transparent 58%),#0
         "config": {
             "css": (
                 "body{font-size:15.5px;}"
-                ".msg-body{line-height:1.95;font-size:15px;}"
+                ".msg-body,.read-preview{line-height:calc(var(--story-leading,1.95) + .1);"
+                "font-size:calc(var(--story-size,16px) + 2px);}"
                 ".session-item{line-height:1.6;}"
             )
         },
@@ -1000,6 +982,59 @@ def serialize(row: Plugin) -> dict[str, Any]:
         "api_key_decryptable": api_key_decryptable,
     }
     return payload
+
+
+def _palette_preview(row: Plugin) -> list[str] | None:
+    """识别全局配色。只展示能独立解析的十六进制值，不执行未启用的 CSS。"""
+    config = row.config if isinstance(row.config, dict) else {}
+    css = re.sub(r"/\*.*?\*/", "", str(config.get("css", "")), flags=re.S)
+    props = {}
+    for block in re.findall(r"(?:^|(?<=[{},]))\s*(?::root|html|body)\s*\{([^{}]*)\}", css):
+        for declaration in block.split(";"):
+            name, sep, value = declaration.partition(":")
+            if sep and name.strip().startswith("--"):
+                props[name.strip()] = value.strip()
+    if "--bg" not in props or not {"--text", "--panel", "--surface"} & props.keys():
+        return None
+    return [
+        props[name]
+        for name in ("--bg", "--brand", "--text")
+        if re.fullmatch(r"#[0-9a-fA-F]{3}(?:[0-9a-fA-F]{3})?", props.get(name, ""))
+    ]
+
+
+def theme_choices(db: Session, user_id: int, activate: int | None = None) -> list[dict]:
+    """仅显式切换时互斥整套配色。独立字号等补丁仍按原优先级叠加。"""
+    stmt = (
+        select(Plugin)
+        .where(Plugin.user_id == user_id, Plugin.kind == "css")
+        .order_by(Plugin.priority, Plugin.id)
+    )
+    if activate is not None:
+        stmt = stmt.with_for_update()
+    rows = list(db.scalars(stmt))
+    palettes = {
+        row.id: colors for row in rows if (colors := _palette_preview(row)) is not None
+    }
+    if activate is not None:
+        if activate not in palettes:
+            raise NotFoundError("找不到这套配色，请刷新插件列表")
+        for row in rows:
+            if row.id in palettes:
+                row.enabled = row.id == activate
+    choices = [
+        {
+            "id": row.id,
+            "name": row.name,
+            "enabled": row.enabled,
+            "palette": row.id in palettes,
+            "colors": palettes.get(row.id, []),
+        }
+        for row in rows
+    ]
+    if activate is not None:
+        db.commit()
+    return choices
 
 
 def theme_css(db: Session, user_id: int) -> str:

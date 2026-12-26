@@ -6,7 +6,7 @@
      2. 统一拆解后端的响应壳 { code, message, data }
      3. 统一把错误转成 ApiError（带业务错误码与 detail）
      4. ★ 每一次调用都会广播出去，供「请求日志」面板展示
-        —— 这是为了让「测试功能」看得见摸得着：能看到真实请求与原始响应
+        —— 这是为了让「测试功能」看得见摸得着：只记录路由、状态、用时和排错编号
    ============================================================ */
 
 const TOKEN_KEY = 'hne_access_token';
@@ -40,6 +40,7 @@ export const session = {
     if (user) localStorage.setItem(USER_KEY, JSON.stringify(user));
   },
   clear() {
+    window.dispatchEvent(new Event('hne-session-end'));
     localStorage.removeItem(TOKEN_KEY);
     localStorage.removeItem(REFRESH_KEY);
     localStorage.removeItem(USER_KEY);
@@ -144,7 +145,11 @@ export async function request(method, path, opts = {}) {
   // ★ 可选超时：只有"列表/详情"这类**应当很快返回**的请求才传 timeoutMs。
   //   不传就维持原来的行为（对话生成可能要几十秒，绝不能给它加超时）。
   //   没有超时的话，后端一旦卡住，页面会永远停在"加载中…"，用户连重试都没有。
-  if (timeoutMs) init.signal = AbortSignal.timeout(timeoutMs);
+  if (opts.signal) init.signal = opts.signal;
+  if (timeoutMs) {
+    const timeout = AbortSignal.timeout(timeoutMs);
+    init.signal = opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout;
+  }
 
   const started = performance.now();
   let response;
@@ -153,13 +158,14 @@ export async function request(method, path, opts = {}) {
   } catch (err) {
     // 超时也走这里（AbortSignal.timeout 抛的是 TimeoutError），
     // 但要说清楚是"超时"还是"连不上"，否则用户会被误导去查服务有没有起。
+    if (err.name === 'AbortError') throw err;
     const timedOut = String(err?.name || '') === 'TimeoutError';
     emitLog({
       method,
-      url: url.pathname + url.search,
+      url: url.pathname,
       status: 0,
       durationMs: Math.round(performance.now() - started),
-      error: String(err),
+      error: timedOut ? '请求超时' : '网络连接失败',
     });
     throw new ApiError({
       status: 0,
@@ -181,11 +187,11 @@ export async function request(method, path, opts = {}) {
 
   emitLog({
     method,
-    url: url.pathname + url.search,
+    url: url.pathname,
     status: response.status,
     durationMs,
-    requestBody: body,
-    responseBody: payload,
+    // 不向任何日志监听器广播表单、消息、密钥、令牌或原始响应。
+    code: /^[A-Z_0-9]{1,48}$/.test(payload?.code) ? payload.code : undefined,
     requestId: response.headers.get('X-Request-ID') || payload?.request_id,
   });
 

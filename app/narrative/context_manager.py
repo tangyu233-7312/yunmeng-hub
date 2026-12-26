@@ -29,6 +29,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -56,27 +57,18 @@ _CJK_RANGES: tuple[tuple[int, int], ...] = (
 )
 
 
-def _is_cjk(char: str) -> bool:
-    code = ord(char)
-    return any(low <= code <= high for low, high in _CJK_RANGES)
+# 连续区间交给正则引擎一次处理，避免对长篇会话中的每个字符逐一遍历七个区间。
+_CJK_RUN = re.compile("[" + "".join(chr(a) + "-" + chr(b) for a, b in _CJK_RANGES) + "]+")
 
 
 def estimate_tokens(text: str | None) -> int:
     """估算一段文本的 token 数（见模块文档的规则说明）。"""
     if not text:
         return 0
-
-    cjk = 0
-    other = 0
-    for char in text:
-        if _is_cjk(char):
-            cjk += 1
-        else:
-            other += 1
-
-    # 其它字符按 4 字符 1 token 折算；不足 1 的部分向上取整，
-    # 避免极短文本（如 "hi"）被算成 0
-    return cjk + max(0, -(-other // 4))
+    if text.isascii():
+        return (len(text) + 3) // 4
+    other = len(_CJK_RUN.sub("", text))
+    return len(text) - other + (other + 3) // 4
 
 
 def estimate_message_tokens(message: Any) -> int:

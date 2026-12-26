@@ -1,3 +1,4 @@
+import { icon, tone, portrait } from 'hne/folio';
 /* ============================================================
    角色卡视图（我的卡库 / 公共卡库）
 
@@ -13,12 +14,11 @@ import {
   bindFileDrop,
   buttonLoading,
   checkboxField,
+  bindLibraryFilters,
   emptyState,
   esc,
   fmtDate,
-  fmtRelative,
   freshViewSignal,
-  initials,
   modal,
   mount,
   mountError,
@@ -56,9 +56,10 @@ let activeSignal = null;
  * ★ 用"记住了哪个信号"而不是布尔标志：布尔标志无法区分"绑的是哪一批"，
  *   上一批的监听器已经随信号失效、标志却还写着"绑过了"，
  *   新批次就永远绑不上 —— 表现是"这个页面的按钮全点不动"。
- *   （同类事故：docs/pitfalls.md 第 22 条，cards.js 与 books.js 各栽过一次。）
+ *   （同类事故：docs/pitfalls.md，cards.js 与 books.js 各栽过一次。）
  */
 let boundSignal = null;
+let listRevision = 0;
 
 /* ==================================================================
    列表
@@ -109,7 +110,8 @@ async function renderCardListInner(root, opts = {}) {
    *   会把**新批次的画面**盖成"加载中…"，然后因为信号已 abort 直接 return ——
    *   于是整页永远停在"加载中"。判据只能是 activeSignal 本身。
    */
-  const isCurrent = () => activeSignal?.signal === signal && !signal.aborted;
+  const revision = ++listRevision;
+  const isCurrent = () => revision === listRevision && activeSignal?.signal === signal && !signal?.aborted;
 
   if (opts.scope && opts.scope !== currentState.scope) {
     currentState = { ...currentState, scope: opts.scope, page: 1 };
@@ -118,7 +120,8 @@ async function renderCardListInner(root, opts = {}) {
   const isLibrary = st.scope === 'public';
 
   if (!isCurrent()) return;
-  mount(root, `<div class="empty"><div class="big">⏳</div><div>加载中…</div></div>`);
+  const results = opts.filter && $('#library-results', root);
+  if (!results) mount(root, '<div class="empty">正在加载…</div>');
 
   let page;
   try {
@@ -134,11 +137,11 @@ async function renderCardListInner(root, opts = {}) {
       },
       // ★ 列表接口必须很快返回；20 秒还没回来说明后端卡住了，
       //   宁可报错给用户一个"重试"按钮，也不要让他对着转圈等到放弃
-      { timeoutMs: 20000 },
+      { timeoutMs: 20000, signal },
     );
   } catch (err) {
     if (!isCurrent()) return;
-    mountError(root, err.toDisplay ? err.toDisplay() : String(err), () =>
+    mountError(results || root, err.toDisplay ? err.toDisplay() : String(err), () =>
       renderCardList(root, { signal: activeSignal?.signal }),
     );
     return;
@@ -147,9 +150,7 @@ async function renderCardListInner(root, opts = {}) {
 
   const cardsHTML = page.items
     .map((c) => {
-      const avatar = c.avatar_url
-        ? `<img class="cc-avatar" src="${esc(c.avatar_url)}" alt="" onerror="this.replaceWith(Object.assign(document.createElement('div'),{className:'cc-avatar',textContent:'${esc(initials(c.name))}'}))" />`
-        : `<div class="cc-avatar">${esc(initials(c.name))}</div>`;
+      const avatar = `<div class="cc-avatar">${portrait(c, esc)}</div>`;
 
       const tags = (c.tags || []).map((t) => `<span class="tag">${esc(t)}</span>`).join('');
 
@@ -157,12 +158,12 @@ async function renderCardListInner(root, opts = {}) {
         c.is_public ? '<span class="badge info">公开</span>' : '<span class="badge neutral">私有</span>',
         c.is_owner ? '<span class="badge ok">我的</span>' : '<span class="badge warn">他人的</span>',
         c.session_count ? `<span class="badge neutral">${c.session_count} 个会话</span>` : '',
-        c.world_book_name ? `<span class="badge neutral">📖 ${esc(c.world_book_name)}</span>` : '',
+        c.world_book_name ? `<span class="badge neutral">${icon('books', 13)} ${esc(c.world_book_name)}</span>` : '',
       ]
         .filter(Boolean)
         .join(' ');
 
-      // 他人公开卡只能看和复制
+      // 修改公开卡之前需要复制到自己的卡库。
       const ownerActions = c.is_owner
         ? `<button class="btn sm sec" data-act="edit">编辑</button>
            <button class="btn sm sec" data-act="dup">复制</button>
@@ -170,29 +171,29 @@ async function renderCardListInner(root, opts = {}) {
         : `<button class="btn sm sec" data-act="dup">复制到我名下</button>`;
 
       return `
-      <div class="cc" data-id="${c.id}">
+      <div class="cc" data-id="${c.id}" data-tone="${tone(c.name)}">
+        ${constellation(tone(c.name))}
         <div class="cc-top">
           ${avatar}
           <div class="cc-headline">
-            <div class="cc-name" title="${esc(c.name)}">${esc(c.name)}</div>
-            <div class="cc-desc">${esc(c.description || '（没有简介）')}</div>
+            <div class="cc-name" title="${esc(c.name)} · 更新于 ${esc(fmtDate(c.updated_at))}">${esc(c.name)}</div>
+            <div class="cc-desc">${esc(c.description || '')}</div>
           </div>
         </div>
         <div class="cc-body">
           <div class="mb8">${badges}</div>
-          <div>${tags || '<span class="faint small">无标签</span>'}</div>
+          <div>${tags}</div>
           ${
             c.greeting_preview
               ? `<div class="cc-greeting">“${esc(c.greeting_preview)}”</div>`
-              : '<div class="cc-greeting faint">（没有开场白 —— 建会话时会是一片空白）</div>'
+              : '<div class="cc-greeting faint">没有开场白，由你先发言。</div>'
           }
         </div>
         <div class="cc-foot">
+          <button class="btn sm" data-start-card="${c.id}" aria-label="和${esc(c.name)}开聊">开聊</button>
           <button class="btn sm sec" data-act="view">详情</button>
           <button class="btn sm sec" data-act="export">导出</button>
           ${ownerActions}
-          <span class="spacer"></span>
-          <span class="faint small">${esc(fmtRelative(c.updated_at))}</span>
         </div>
       </div>`;
     })
@@ -200,17 +201,43 @@ async function renderCardListInner(root, opts = {}) {
 
   const totalPages = Math.max(1, Math.ceil(page.total / st.limit));
 
-  mount(
-    root,
-    `
+  const items = `
+    <div class="small muted mb8">
+      共 <b>${page.total}</b> 张${st.q ? `（搜索「${esc(st.q)}」）` : ''}${st.tag ? `（标签「${esc(st.tag)}」）` : ''}
+      · 第 ${st.page} / ${totalPages} 页
+    </div>
+
+    ${
+      page.items.length
+        ? `<div class="grid cards" data-view="cards">${cardsHTML}</div>`
+        : st.q || st.tag
+          ? emptyState(icon('search',32), '没有匹配的角色卡', '换个关键词，或重置筛选条件。')
+          : isLibrary
+            ? emptyState(icon('cards',34), '还没有公开的角色卡', '将自己的角色卡设为公开，就能在这里看到它。')
+            : emptyState(icon('cards',34), '还没有角色卡', '新建角色，或导入 PNG、JSON 格式的角色卡。')
+    }
+
+    ${
+      totalPages > 1
+        ? `<div class="center mt20">
+             <button class="btn sec sm" id="pg-prev" ${st.page <= 1 ? 'disabled' : ''}>← 上一页</button>
+             <span class="muted" style="margin:0 12px">${st.page} / ${totalPages}</span>
+             <button class="btn sec sm" id="pg-next" ${st.page >= totalPages ? 'disabled' : ''}>下一页 →</button>
+           </div>`
+        : ''
+    }`;
+  if (results) {
+    mount(results, items);
+  } else {
+    mount(root, `
     <div class="page-head">
       <div>
         <h1>角色卡</h1>
         <div class="sub">
           ${
             isLibrary
-              ? '其他用户公开分享的角色卡。你只能查看和复制 —— 复制一份到自己名下才能修改。'
-              : '角色卡描述「AI 要扮演谁」，是叙事引擎的人设来源。支持导入 SillyTavern 的 PNG / JSON 角色卡。'
+              ? '可直接与公开角色开聊。要修改设定，请先复制到自己的卡库。'
+              : '管理角色设定与开场白，支持导入 SillyTavern 的 PNG 和 JSON 角色卡。'
           }
         </div>
       </div>
@@ -243,46 +270,11 @@ async function renderCardListInner(root, opts = {}) {
       <button class="btn sec sm" id="btn-reset">重置</button>
     </div>
 
-    <div class="small muted mb8">
-      共 <b>${page.total}</b> 张${st.q ? `（搜索「${esc(st.q)}」）` : ''}${st.tag ? `（标签「${esc(st.tag)}」）` : ''}
-      · 第 ${st.page} / ${totalPages} 页
-    </div>
-
-    ${
-      page.items.length
-        ? `<div class="grid cards" data-view="cards">${cardsHTML}</div>`
-        : isLibrary
-          ? emptyState('📚', '公共卡库里还没有人公开角色卡', '去「我的角色卡」把某张卡设为公开，它就会出现在这里。')
-          : emptyState('🎭', '还没有角色卡', '点右上角「新建角色卡」，或者直接导入一张 PNG 角色卡。')
-    }
-
-    ${
-      totalPages > 1
-        ? `<div class="center mt20">
-             <button class="btn sec sm" id="pg-prev" ${st.page <= 1 ? 'disabled' : ''}>← 上一页</button>
-             <span class="muted" style="margin:0 12px">${st.page} / ${totalPages}</span>
-             <button class="btn sec sm" id="pg-next" ${st.page >= totalPages ? 'disabled' : ''}>下一页 →</button>
-           </div>`
-        : ''
-    }`,
-  );
-
-  /* ---------------- 事件绑定 ----------------
-     ★★ 这里必须分成**两类**来绑，混在一起就是"切一次卡库之后按钮全失效"的病根：
-
-       1. 工具栏按钮 / 输入框（#scope-tabs、#f-q、#f-tag、#f-sort、#btn-reset、
-          #pg-*、#btn-new、#btn-import-*）——它们**属于本次渲染出来的 DOM**，
-          mount() 会把旧节点整个换掉，旧监听器跟着节点一起消失。
-          所以：**每次渲染后都必须重新绑**。
-          （以前这里用"这一批绑过就不再绑"的守卫，于是第二次渲染出来的按钮
-            天生没有监听器：点一下「公共卡库」重新渲染之后，别的按钮全都点不动了
-            —— 用户实际反馈过这个现象。）
-
-       2. 挂在常驻 #view 上的事件委托（卡片上的 data-act 按钮）——
-          节点不会被换掉，所以**每批只能绑一次**，重复绑会"点一下弹 N 个窗"。
-   */
-  if (bindSignal.aborted) return;
-  bindToolbar(root, bindSignal);
+    <section id="library-results" aria-live="polite">${items}</section>`);
+    bindToolbar(root, bindSignal);
+  }
+  bindPagination(root);
+  // 结果节点会被替换，挂在常驻视图的事件委托每批只能绑定一次。
   if (boundSignal !== bindSignal) {
     boundSignal = bindSignal;
     bindCardActions(root, bindSignal);
@@ -291,8 +283,6 @@ async function renderCardListInner(root, opts = {}) {
 
 /** 工具栏：属于本次渲染出来的节点，每次渲染后都要重绑 */
 function bindToolbar(root, signal) {
-  const st = currentState;
-
   $('#scope-tabs', root).addEventListener('click', (e) => {
     const b = e.target.closest('button[data-scope]');
     if (!b) return;
@@ -300,17 +290,10 @@ function bindToolbar(root, signal) {
     renderCardList(root, { scope: b.dataset.scope, signal: activeSignal?.signal });
   });
 
-  // 搜索/标签共用同一个防抖计时器：任何一个被清掉都重新计时
-  let debounce;
-  const debounced = (patch) => {
-    clearTimeout(debounce);
-    debounce = setTimeout(() => {
-      currentState = { ...currentState, ...patch, page: 1 };
-      renderCardList(root, { signal: activeSignal?.signal });
-    }, 350);
-  };
-  $('#f-q', root).addEventListener('input', (e) => debounced({ q: e.target.value.trim() }));
-  $('#f-tag', root).addEventListener('input', (e) => debounced({ tag: e.target.value.trim() }));
+  bindLibraryFilters(root, (q, tag) => {
+    listRevision++;
+    currentState = { ...currentState, q, tag, page: 1 };
+  }, () => renderCardList(root, { signal, filter: true }));
   $('#f-sort', root).addEventListener('change', (e) => {
     currentState = { ...currentState, sort: e.target.value, page: 1 };
     renderCardList(root, { signal: activeSignal?.signal });
@@ -319,6 +302,13 @@ function bindToolbar(root, signal) {
     currentState = { ...currentState, q: '', tag: '', sort: 'recent', page: 1 };
     renderCardList(root, { signal: activeSignal?.signal });
   });
+  $('#btn-new', root)?.addEventListener('click', () => openCardForm(root, null));
+  $('#btn-import-png', root)?.addEventListener('click', () => openPngImport(root));
+  $('#btn-import-json', root)?.addEventListener('click', () => openJsonImport(root));
+}
+
+function bindPagination(root) {
+  const st = currentState;
   $('#pg-prev', root)?.addEventListener('click', () => {
     currentState = { ...currentState, page: Math.max(1, st.page - 1) };
     renderCardList(root, { signal: activeSignal?.signal });
@@ -327,10 +317,6 @@ function bindToolbar(root, signal) {
     currentState = { ...currentState, page: st.page + 1 };
     renderCardList(root, { signal: activeSignal?.signal });
   });
-
-  $('#btn-new', root)?.addEventListener('click', () => openCardForm(root, null));
-  $('#btn-import-png', root)?.addEventListener('click', () => openPngImport(root));
-  $('#btn-import-json', root)?.addEventListener('click', () => openJsonImport(root));
 }
 
 /** 卡片上的操作按钮：委托在常驻 #view 上，每批只绑一次 */
@@ -1255,4 +1241,26 @@ function downloadJson(obj, filename) {
   a.click();
   a.remove();
   URL.revokeObjectURL(url);
+}
+
+
+// 卡库的小星图只用本地坐标。沿用头像的星色，换主题时一起变化。
+function constellation(shape) {
+  const points = {
+    luna: '8,64 45,31 78,38 116,16 144,38 118,58 78,38',
+    iris: '16,45 39,55 76,20 100,35 116,8 145,29',
+    dusk: '18,51 49,24 72,44 110,11 136,17 148,45',
+    nova: '18,27 55,55 82,23 113,46 141,11',
+    mist: '18,20 47,49 76,31 113,13 134,49 76,31',
+    dawn: '6,40 50,17 78,55 112,32 140,44 124,11 112,32',
+    orbit: '15,60 49,43 74,17 103,22 126,50 146,35 122,9 103,22',
+  }[shape];
+  const stars = points.split(' ').map((point, i) => {
+    const [x, y] = point.split(',');
+    return `<circle cx="${x}" cy="${y}" r="${i === 3 ? 2.7 : 1.6}"/>`;
+  });
+  return `<svg class="constellation" aria-hidden="true" viewBox="0 0 158 74" fill="currentColor">
+    <polyline points="${points}" stroke="currentColor" stroke-width=".7" opacity=".62" fill="none"/>
+    ${stars.join('')}
+  </svg>`;
 }

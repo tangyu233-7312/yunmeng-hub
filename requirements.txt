@@ -17,6 +17,8 @@ cryptography==50.0.1
 
 # Local vector storage and LLM HTTP adapters
 chromadb==1.5.9
+# Chroma 1.5.9 的本地 ONNX 嵌入仍调用 Tokenizer.enable_truncation。
+tokenizers==0.23.2
 httpx==0.28.1
 
 # Authentication, logging and time-limited imported regex execution

@@ -37,7 +37,6 @@ param(
   [switch]$Clean,
   # ★ 模拟"用户机器上早就有一份配置"（而不是全新安装后过向导）。
   #   用途：复现并验证"旧配置里没有 HNE_DB_BACKEND"这条最危险的升级路径
-  #   （真实事故见 docs/handoff.md §34.1）。
   #   配套的 `-EnvFile` 提供那份配置的内容；本开关会把它复制到临时 profile 的
   #   `config\.env`，并**刻意删掉 HNE_DB_BACKEND 那一行**。
   [switch]$SeedUserConfig
@@ -99,19 +98,11 @@ if (-not $Installer) {
 if (-not $Installer -or -not (Test-Path $Installer)) { throw "找不到安装包：$Installer" }
 Info ("安装包：{0}（{1:N1} MB）" -f $Installer, ((Get-Item $Installer).Length / 1MB))
 
-# ★★ 两种验收模式（默认零配置 —— 因为那才是"装完即用"的形态）
-#
-#   · 不加 -EnvFile 且仓库根没有 .env → **零配置模式**：
-#     一个字段都不填，直接点「保存并开始」，核对 SQLite 文件与自动生成的密钥。
-#   · 给了 -EnvFile（或仓库根有 .env）→ **MySQL 可选模式**：
-#     把存储方式切成 MySQL、按该文件填连接信息。
-#
-# ★ 第一版把"必须有 .env"写成了硬前置（`throw "找不到配置模板"`），
-#   那在零配置形态下等于**默认拒绝验收** —— 而零配置恰恰是这一版的主路径。
-if (-not $EnvFile -and (Test-Path (Join-Path $RepoRoot '.env'))) {
-  $EnvFile = Join-Path $RepoRoot '.env'
+# 默认使用全新的 SQLite 数据。仅显式传入 -EnvFile 时读取指定的测试配置。
+$ZeroConfig = [string]::IsNullOrWhiteSpace($EnvFile)
+if (-not $ZeroConfig -and -not (Test-Path -LiteralPath $EnvFile -PathType Leaf)) {
+  throw '找不到指定的测试配置文件'
 }
-$ZeroConfig = [string]::IsNullOrWhiteSpace($EnvFile) -or -not (Test-Path $EnvFile)
 if ($ZeroConfig) {
   Info '验收模式：零配置（默认形态 · SQLite）—— 一个字段都不填'
   Info '（想验 MySQL 那条路：powershell -File desktop\scripts\verify_installer.ps1 -EnvFile .env）'
@@ -295,7 +286,7 @@ if ($logText -match '\[state\][^\r\n]*\bstep=setup\b') {
 #
 # ★★ 这一段专门验"老用户升级"那条最危险的路径：配置里**没有 HNE_DB_BACKEND**、
 #   只有 MySQL 连接信息。正确行为是**继续用 MySQL**；
-#   若退化成默认的 sqlite，用户就会看到一份空库（真实事故见 docs/handoff.md §34.1）。
+#   若退化成默认的 sqlite，用户就会看到一份空库。
 if ($SeedUserConfig) {
   Step '4b/7 旧配置（无 HNE_DB_BACKEND）必须继续用 MySQL'
 

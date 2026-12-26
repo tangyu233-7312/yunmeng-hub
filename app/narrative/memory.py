@@ -263,9 +263,15 @@ def recall(
         return RecallResult()
 
     def _run() -> RecallResult:
+        # 只给故事记忆补充一名中文词面候选，世界书仍走独立的关键词匹配。
+        terms = ()
+        if session_id is not None and not cross_session and top_k > 1:
+            pairs = re.findall(r"(?=([\u3400-\u9fff]{2}))", text)
+            terms = tuple(dict.fromkeys(pairs))[:12]
         hits = search_memories(
             user_id,
             text,
+            terms=terms,
             top_k=max(1, top_k),
             session_id=None if cross_session else session_id,
         )
@@ -287,7 +293,13 @@ def recall(
                 continue
             seen.add(key)
             kept.append(hit)
-        return RecallResult(hits=kept, filtered=dropped)
+        if terms and kept:
+            from app.narrative.retrieval import overlap_ratio
+            best = max(kept, key=lambda h: overlap_ratio(text, h.text))
+            if any(t in best.text for t in terms):
+                kept.remove(best)
+                kept.insert(0, best)
+        return RecallResult(hits=kept[:max(1, top_k)], filtered=dropped)
 
     return _safe(lambda: _run(), f"session_id={session_id}", fallback=RecallResult())
 

@@ -438,24 +438,30 @@ def test_fork_copies_session_level_state(client: TestClient, user: dict) -> None
     enable_branch(client, user, session["id"])
 
     # 手工给主线写上"会话级数据"（走库，模拟已经玩了一段时间的会话）
+    first_reply = last_assistant(detail(client, user, session["id"]))
     with session_scope() as db:
         row = db.get(NarrativeSession, session["id"])
         row.rolling_summary = "（第 1~1 轮）他在北境遇到了一个旅人。"
         row.summary_from_round = 1
         row.summary_to_round = 1
-        row.summarized_until_message_id = 1
+        row.summarized_until_message_id = first_reply["id"]
         row.state_json = '{"hp": 88}'
         row.state_schema_json = '{"spec": 1, "source": "card", "fields": []}'
         row.memory_anchors_json = '["他怕黑"]'
         db.commit()
 
+    # 只有在分叉点之前已完成的第一轮及其状态可以被复制。
+    send(client, user, session["id"], "第二轮")
     target = last_assistant(detail(client, user, session["id"]))
     twin = fork(client, user, session["id"], after_message_id=target["id"])["session"]
 
     twin_row = _db_session(twin["id"])
     assert twin_row.rolling_summary == "（第 1~1 轮）他在北境遇到了一个旅人。"
     assert twin_row.summary_to_round == 1
-    assert twin_row.summarized_until_message_id == 1
+    copied = detail(client, user, twin["id"])["messages"]
+    assert copied[-2]["role"] == "assistant"
+    assert twin_row.summarized_until_message_id == copied[-2]["id"]
+    assert twin_row.summarized_until_message_id != first_reply["id"]
     assert twin_row.state_json == '{"hp": 88}'
     assert twin_row.state_schema_json == '{"spec": 1, "source": "card", "fields": []}'
     assert twin_row.memory_anchors_json == '["他怕黑"]'

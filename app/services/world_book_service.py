@@ -73,34 +73,6 @@ def display_name_for(name: str | None, entry_count: int) -> str:
 # ==================================================================
 #  查询
 # ==================================================================
-def list_books(
-    db: Session,
-    user_id: int,
-    *,
-    q: str | None = None,
-    limit: int = DEFAULT_LIMIT,
-    offset: int = 0,
-) -> tuple[list[WorldBook], int]:
-    """分页列出该用户的世界书（完整实体，返回 (当前页, 总条数)）。
-
-    ⚠️ **接口层不要用这个函数**：它会把 `entries` 这个可能很大的 JSON 列
-    整个读进来。列表接口请用 `list_book_briefs()` —— 原因见那里的说明。
-    这里保留是为了给"确实需要整本世界书"的场景（脚本、批量导出）用。
-    """
-    conditions = _list_conditions(user_id, q)
-    total = db.scalar(
-        select(func.count()).select_from(WorldBook).where(*conditions)
-    ) or 0
-    statement = (
-        select(WorldBook)
-        .where(*conditions)
-        .order_by(WorldBook.updated_at.desc(), WorldBook.id.desc())
-        .limit(limit)
-        .offset(offset)
-    )
-    return list(db.scalars(statement).all()), int(total)
-
-
 #: 世界书列表要用的标量列（**不含 entries / extra_data**）
 _BRIEF_COLUMNS = (
     WorldBook.id,

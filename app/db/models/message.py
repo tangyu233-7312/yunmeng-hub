@@ -66,6 +66,12 @@ class Message(Base):
     )
 
     # ---------------- 元数据（便于统计与成本分析）----------------
+    checkpoint_json: Mapped[str | None] = mapped_column(
+        LongText, nullable=True, deferred=True, comment="发言前的系统与卡片状态快照"
+    )
+    request_key: Mapped[str | None] = mapped_column(
+        String(80), nullable=True, comment="客户端发送标识，重试时用于去重"
+    )
     token_count: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, comment="本条消息的 token 数"
     )

@@ -1,5 +1,3 @@
-"""Independent business rules; see docs/测试计划.md for risk and scope."""
-
 from __future__ import annotations
 
 import json
@@ -10,12 +8,12 @@ import httpx
 
 import pytest
 
+from tests.unit.mock_provider import mock_provider
 
 from app.llm import (
     ChatMessage,
     ChatRequest,
     GenerationParams,
-    create_provider,
 )
 
 from app.llm.anthropic import AnthropicProvider
@@ -50,7 +48,8 @@ def make_anthropic(
     base_url: str = "https://api.anthropic.com/v1",
     api_key: str = "sk-ant-test-key",
 ) -> BaseLLMProvider:
-    provider = create_provider(
+    provider = mock_provider(
+        handler,
         provider_type="anthropic",
         base_url=base_url,
         api_key=api_key,
@@ -58,7 +57,6 @@ def make_anthropic(
         extra_params=params,
         max_retries=max_retries,
     )
-    provider._client = httpx.Client(transport=httpx.MockTransport(handler), timeout=30)
     return provider
 
 

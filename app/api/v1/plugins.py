@@ -5,6 +5,8 @@
     POST   /plugins                    手工新建一个插件
     POST   /plugins/catalog/{key}      添加 / **更新**一条内置示例（作者注 / 云梦枢主题 …）
     POST   /plugins/install            从 GitHub 安装（只允许 GitHub）
+    GET    /plugins/themes             列出已安装的配色与独立样式
+    POST   /plugins/themes/{id}/activate 切换配色
     GET    /plugins/theme.css          取启用中的 CSS 插件拼成的样式（前端注入）
     PATCH  /plugins/{id}               改（启停 / 顺序 / 配置 / 名字）
     DELETE /plugins/{id}               删除
@@ -34,6 +36,7 @@ from app.schemas.plugin import (
     PluginInstallResult,
     PluginListOut,
     PluginOut,
+    PluginThemeChoice,
     PluginUpdate,
     UnsupportedExtension,
 )
@@ -96,6 +99,21 @@ def install_plugin(
         manifest_keys=keys,
     )
     return ApiResponse.ok(result, message=f"插件「{row.name}」已安装")
+
+
+@router.get("/themes", summary="列出已安装的配色和样式插件")
+def themes(
+    db: DbSession, current_user: CurrentUser
+) -> ApiResponse[list[PluginThemeChoice]]:
+    # 仅读取，不触发插件列表的首次初始化。
+    return ApiResponse.ok(plugin_service.theme_choices(db, current_user.id))
+
+
+@router.post("/themes/{plugin_id}/activate", summary="切换整套配色，保留字体等独立样式")
+def activate_theme(
+    plugin_id: int, db: DbSession, current_user: CurrentUser
+) -> ApiResponse[list[PluginThemeChoice]]:
+    return ApiResponse.ok(plugin_service.theme_choices(db, current_user.id, plugin_id))
 
 
 @router.get(

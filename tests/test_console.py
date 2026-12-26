@@ -65,6 +65,9 @@ def test_console_without_trailing_slash_redirects(client: TestClient) -> None:
     ("path", "expect_type"),
     [
         ("/console/css/styles.css", "text/css"),
+        ("/console/css/edition.css", "text/css"),
+        ("/console/js/folio.js", "javascript"),
+        ("/console/img/cloudline.webp", "image/webp"),
         ("/console/js/boot.js", "javascript"),
         ("/console/js/app.js", "javascript"),
         ("/console/js/api.js", "javascript"),
@@ -132,6 +135,8 @@ def test_console_module_urls_are_versioned(client: TestClient) -> None:
         "hne/app",
         "hne/api",
         "hne/ui",
+        "hne/chat-tools",
+        "hne/folio",
         "hne/stream-buffer",
         "hne/auth",
         "hne/cards",

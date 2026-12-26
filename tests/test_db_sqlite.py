@@ -387,7 +387,7 @@ def _resolve_backend_with_config(tmp_path: Path, config_text: str) -> str:
     cfg.write_text(config_text, encoding="utf-8")
     # ★ 必须把 HNE_*、以及**裸的 MYSQL_*/DB_*** 都丢掉：
     #   推断逻辑读的是**裸键名**（MYSQL_HOST/MYSQL_USER），
-    #   宿主环境里残留的同名变量会把结论污染掉（真踩过，见 handoff §34）。
+    #   宿主环境里残留的同名变量会把结论污染掉。
     env = {
         k: v
         for k, v in os.environ.items()

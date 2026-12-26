@@ -260,12 +260,7 @@ class OpenAICompatibleProvider(BaseLLMProvider):
 
     # ==================== 思考强度不被支持时的自动退回 ====================
     #
-    #: 已确认「不接受 reasoning_effort」的模型集合（进程内缓存）。
-    #:
-    #: ★ 为什么需要这个缓存：删掉「思考强度探测」功能之后（见 docs/dev-notes/handoff.md
-    #   第二十七轮），我们改为**直接发送、失败自动退回**。但如果不记下来，
-    #   那么一个不支持的模型会**每次调用都白试一次**（多一次 400 往返）——
-    #   对长会话是明显的浪费。所以第一次确认不支持后，后续请求直接跳过该参数。
+    #: 缓存已明确拒绝 reasoning_effort 的模型，避免后续每次调用都多一次 400 和重试。
     _EFFORT_UNSUPPORTED_MODELS: set[str] = set()
 
     def _effort_rejected(self, status_code: int, body: Any) -> bool:

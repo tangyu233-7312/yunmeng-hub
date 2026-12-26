@@ -1,7 +1,7 @@
-"""Independent business rules; see docs/测试计划.md for risk and scope."""
-
 from __future__ import annotations
 
+
+import secrets
 
 import pytest
 
@@ -153,7 +153,7 @@ def test_imagegen_config_is_normalized_and_key_is_encrypted() -> None:
 def test_imagegen_update_without_key_keeps_old_ciphertext() -> None:
     config = plugin_service.validate_config(
         "imagegen",
-        _valid_imagegen_config(api_key="sk-keep-me-please"),
+        _valid_imagegen_config(api_key=secrets.token_urlsafe(24)),
         allow_secrets=True,
     )
     updated = plugin_service.validate_config(

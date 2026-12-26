@@ -46,7 +46,6 @@ import websockets
 # ★ Windows 控制台默认是 GBK（cp936），打印一个 GBK 编不出来的字符（比如 "✓"）
 #   就会直接 UnicodeEncodeError 抛出去 —— 而这个脚本跑在验收中间，
 #   于是"断言已经通过"也会被记成"这一步失败"（实测踩到：按钮断言刚过就崩）。
-#   项目里 scripts/smoke_test.py 早就用了同一招，这里补齐。
 for _stream in (sys.stdout, sys.stderr):
     if hasattr(_stream, "reconfigure"):
         _stream.reconfigure(encoding="utf-8", errors="replace")

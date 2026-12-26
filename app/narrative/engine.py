@@ -31,9 +31,9 @@ from typing import Any
 
 from loguru import logger
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 
-from app.core.exceptions import BadRequestError
+from app.core.exceptions import BadRequestError, ConflictError
 from app.db.models import (
     CharacterCard,
     LLMProvider,
@@ -51,7 +51,7 @@ from app.narrative.context_manager import (
     estimate_tokens,
     prepare_context,
 )
-from app.narrative import sessions
+from app.narrative import sessions, timeline
 from app.narrative import anchors as anchors_mod
 from app.narrative import card_state as card_state_mod
 from app.narrative import dice as dice_mod
@@ -225,6 +225,7 @@ def build_session_prompt(
     translate_hint: str = "",
     plugins: list[Any] | None = None,
     pure_chat: bool = False,
+    visible_ids: set[int] | None = None,
 ) -> SessionPrompt:
     """把「世界书关键词触发 + 长期记忆召回 + 提示词拼装」串成一步。
 
@@ -287,6 +288,7 @@ def build_session_prompt(
         book=book,
         history=history,
         query=query,
+        visible_ids=visible_ids,
         user_id=user_id,
         session_id=session_id,
         scan_depth=scan_depth,
@@ -371,7 +373,9 @@ def build_session_prompt(
     return SessionPrompt(prompt=prompt, scan=scan, recall=recall, memory_block=memory_block)
 
 
-def prepare_turn(db: Session, session: NarrativeSession, history: list[Message]) -> PreparedTurn:
+def prepare_turn(
+    db: Session, session: NarrativeSession, history: list[Message], *, staging: bool = False
+) -> PreparedTurn:
     """构建提示词、按预算裁剪上下文、构造适配器。
 
     这里会**顺带**把裁剪掉的旧对话压成滚动摘要写回数据库 ——
@@ -410,6 +414,8 @@ def prepare_turn(db: Session, session: NarrativeSession, history: list[Message])
     #   到点 && auto=true   → 自动合并一次（花一次模型调用；这是用户自己在面板里开的）
     #   到点 && auto=false  → **只算出一个"该总结了"的状态**，界面弹横幅等他点按钮
     # ★ 无论哪条路，被覆盖的那一块都不再进提示词（否则总结与原文同时占 token）。
+    original_history = history
+    visible_ids = {m.id for m in history}
     summary_outcome = None
     summary_state: dict[str, Any] = {}
     if not sessions.is_pure_chat(session):
@@ -435,7 +441,7 @@ def prepare_turn(db: Session, session: NarrativeSession, history: list[Message])
                 summary_outcome.to_round,
                 summary_outcome.reason or "ok",
             )
-            if summary_outcome.merged:
+            if summary_outcome.merged and not staging:
                 db.commit()
                 db.refresh(session)
         # 提醒状态：界面据此弹横幅（auto 开着就不必提醒了，免得打扰）
@@ -449,6 +455,7 @@ def prepare_turn(db: Session, session: NarrativeSession, history: list[Message])
 
     preset_row, preset_config = resolve_preset(db, session)
     built = build_session_prompt(
+        visible_ids=visible_ids,
         user_id=session.user_id,
         session_id=session.id,
         card=card,
@@ -501,7 +508,10 @@ def prepare_turn(db: Session, session: NarrativeSession, history: list[Message])
     )
 
     if context.dropped_messages:
-        _persist_summary(db, session, context)
+        if staging:
+            summary_mod.append_dropped(session, context.dropped_messages, original_history)
+        else:
+            _persist_summary(db, session, context)
 
     # 本轮的总结结果写进提示词元信息：界面要能说清"这份前情提要是模型写的还是本地压的"
     if summary_outcome is not None and summary_outcome.merged:
@@ -676,7 +686,9 @@ def load_history(db: Session, session_id: int) -> list[Message]:
 
     rows = list(
         db.scalars(
-            select(Message).where(Message.session_id == session_id).order_by(Message.id)
+            select(Message).options(defer(Message.reasoning)).where(
+                Message.session_id == session_id
+            ).order_by(Message.id)
         ).all()
     )
     return rows
@@ -752,7 +764,7 @@ def _translate_input(
     return translated, outcome
 
 
-def save_user_message(db: Session, session: NarrativeSession, content: str) -> Message:
+def save_user_message(db: Session, session: NarrativeSession, content: str, *, request_key: str | None = None) -> Message:
     """先落库用户消息（见模块文档的说明）。
 
     ★ 骰子指令在这里**掷定**（`/r 3d6`、`掷骰 1d20+5`）：这是用户消息唯一的落库点，
@@ -764,6 +776,12 @@ def save_user_message(db: Session, session: NarrativeSession, content: str) -> M
       用户原话存进 `translation_json.text`（界面默认显示原文，可切换）。
       于是提示词装配不需要任何"替换历史"的机制 —— 少一处改动就少一处不一致。
     """
+    if request_key:
+        existing = db.scalar(select(Message.id).where(
+            Message.session_id == session.id, Message.request_key == request_key
+        ))
+        if existing is not None:
+            raise ConflictError("这条消息已接收，请刷新查看原回复", detail={"message_id": existing})
     text = content.strip()
     if not text:
         raise BadRequestError("消息内容不能为空")
@@ -788,6 +806,8 @@ def save_user_message(db: Session, session: NarrativeSession, content: str) -> M
     message = Message(
         session_id=session.id,
         role="user",
+        request_key=request_key,
+        checkpoint_json=timeline.capture(db, session),
         content=model_text,
         token_count=estimate_tokens(model_text),
         model_name=None,
@@ -1097,6 +1117,8 @@ def save_assistant_reply(
             notes.extend(card_state_mod.drift_notes(diff))
     # ★ total_tokens 统计的是"累计消耗"，所以把输入与输出都算进去；
     #   只算输出会让用户严重低估成本（长会话里输入往往远大于输出）
+    if usage is not None and usage.total_tokens:
+        session.reported_tokens = (session.reported_tokens or 0) + int(usage.total_tokens)
     spent = usage.total_tokens if usage is not None and usage.total_tokens else token_count
     session.total_tokens = (session.total_tokens or 0) + int(spent or 0)
     session.last_active_at = sessions.now()
@@ -1181,7 +1203,8 @@ def reply(db: Session, session: NarrativeSession, user_message: Message) -> tupl
 #  流式
 # ==================================================================
 def stream_reply(
-    db: Session, session: NarrativeSession, user_message: Message
+    db: Session, session: NarrativeSession, user_message: Message, *,
+    regenerate: bool = False, replacement: str | None = None
 ) -> Iterator[tuple[str, Any]]:
     """流式：逐段产出 (事件类型, 数据)。
 
@@ -1200,11 +1223,23 @@ def stream_reply(
       不会阻塞事件循环 —— 这是本项目「同步 ORM + 异步流式」的落点。
     """
     history = load_history(db, session.id)
-
+    targets = [m for m in history if m.id > user_message.id] if regenerate else []
+    draft = None
+    if targets or replacement is not None:
+        history = [m for m in history if m.id <= user_message.id]
+        draft = timeline.candidate(session, history)
+        if replacement is not None:
+            # 临时消息不加入 ORM。上游失败或用户停止时，连原来的提问也保持原样。
+            history[-1] = Message(
+                id=user_message.id, session_id=session.id, role="user",
+                content=replacement, token_count=estimate_tokens(replacement),
+                created_at=user_message.created_at,
+            )
     try:
-        turn = prepare_turn(db, session, history)
+        turn = prepare_turn(db, draft or session, history, staging=draft is not None)
     except BaseException:
-        touch_session(db, session)
+        if draft is None:
+            touch_session(db, session)
         raise
 
     adapter = turn.adapter
@@ -1244,6 +1279,9 @@ def stream_reply(
         # ★ 判据是"正文**或思考**有东西就留"（2026-10-13 改）：
         #   推理模型常常先想很久、正文一个字都还没吐 —— 只看 buffer 的话，
         #   这一轮会什么都不存，用户回来看到"自己那句话孤零零摆着"，思考一起没了。
+        if draft is not None:
+            # 中断的候选不得覆盖原稿。普通发送仍按原约定保留中断正文。
+            raise
         if buffer or reasoning:
             _keep_partial(db, session, turn, "".join(buffer), reasoning, usage, started)
         else:
@@ -1276,7 +1314,9 @@ def stream_reply(
             "reasoning_preview": "".join(reasoning)[:200],
         }
         # ★ 同上：只想着、还没写正文也要留（否则用户看到的是"什么都没有"）
-        if content.strip() or reasoning:
+        if draft is not None:
+            reason_text += " 已保留原回复。"
+        elif content.strip() or reasoning:
             _keep_partial(db, session, turn, content, reasoning, usage, started)
         else:
             touch_session(db, session)
@@ -1288,21 +1328,47 @@ def stream_reply(
         }
         return
 
+    # 重写会移除后续剧情。只收到片段、缺失结束信号时，不能当作完整的替代稿。
+    if draft is not None and finish_reason in (None, "length", "content_filter"):
+        reason = {
+            None: "服务商没有返回生成完成标记",
+            "length": "新回复超过输出上限，可调大最大输出 Token 后重试",
+            "content_filter": "服务商停止了这次输出",
+        }[finish_reason]
+        yield "error", {
+            "code": "LLM_INCOMPLETE_REPLY",
+            "message": f"{reason}。已保留原剧情。",
+            "status": 502,
+            "detail": {"finish_reason": finish_reason},
+        }
+        return
+
     latency_ms = int((time.perf_counter() - started) * 1000)
-    message = save_assistant_reply(
-        db,
-        session,
-        content=content,
-        model_name=_effective_model_name(turn),
-        token_count=(usage.completion_tokens if usage else 0) or estimate_tokens(content),
-        latency_ms=latency_ms,
-        usage=usage,
-        estimated_input_tokens=turn.context.estimated_tokens,
-        # 状态校验的提醒随 "done" 事件一起发给前端
-        notes=notes,
-        # ★ 流式这一轮攒下来的思考过程，一并落库（见模型的 reasoning 列注释）
-        reasoning="".join(reasoning),
-    )
+    cleanup = None
+    try:
+        if draft is not None:
+            if replacement is not None:
+                sessions.apply_message_edit(user_message, replacement)
+            cleanup = timeline.truncate(db, session, history, targets, user_message.checkpoint_json, draft)
+        message = save_assistant_reply(
+            db,
+            session,
+            content=content,
+            model_name=_effective_model_name(turn),
+            token_count=(usage.completion_tokens if usage else 0) or estimate_tokens(content),
+            latency_ms=latency_ms,
+            usage=usage,
+            estimated_input_tokens=turn.context.estimated_tokens,
+            # 状态校验的提醒随 "done" 事件一起发给前端
+            notes=notes,
+            # ★ 流式这一轮攒下来的思考过程，一并落库（见模型的 reasoning 列注释）
+            reasoning="".join(reasoning),
+        )
+    except BaseException:
+        db.rollback()
+        raise
+    if cleanup is not None:
+        timeline.after_commit(db, session, *cleanup)
     # ★ 翻译中间件：先把回复译好，再写记忆（记忆写"给人看的那一份"，见 _display_message）
     #   ★ 译之前先告诉前端一声：这一步是**同步的模型调用**（实测好几秒），
     #     不提示的话用户看完英文原文就干等，会以为界面卡住了。
@@ -1376,6 +1442,7 @@ def stream_reply(
         "session": {
             "message_count": session.message_count,
             "total_tokens": session.total_tokens,
+            "reported_tokens": session.reported_tokens,
             "rolling_summary_updated": turn.summary_updated,
         },
     }

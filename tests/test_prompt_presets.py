@@ -448,6 +448,21 @@ class TestBlocks:
 #  六、★ 绑定到会话之后，真正发出去的消息里有没有预设的内容
 # ==================================================================
 class TestSessionBinding:
+    def test_create_with_preset(self, client: TestClient, user: dict, other_user: dict) -> None:
+        card = make_card(client, user)
+        preset = make_preset(client, user)
+        payload = {"character_card_id": card["id"], "prompt_preset_id": preset["id"]}
+        response = client.post(BASE, json=payload, headers=user["headers"])
+        assert response.status_code == 201, response.text
+        data = response.json()["data"]
+        assert data["prompt_preset"]["id"] == preset["id"]
+        assert data["effective_preset"]["from"] == "session"
+
+        payload["character_card_id"] = make_card(client, other_user)["id"]
+        response = client.post(BASE, json=payload, headers=other_user["headers"])
+        assert response.status_code == 404
+        assert not client.get(BASE, headers=other_user["headers"]).json()["data"]["items"]
+
     def test_preset_content_reaches_the_model(
         self, client: TestClient, user: dict
     ) -> None:

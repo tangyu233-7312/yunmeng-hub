@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import argparse
+import secrets
 import importlib.util
 from types import ModuleType
 import json
@@ -50,7 +51,7 @@ def test_real_looking_key_outside_tests_is_a_blocker(tmp_path: Path) -> None:
     """源码里出现高熵密钥 → BLOCKER（这条是闸门的核心价值）。"""
     result = _scan(
         tmp_path,
-        {"app/core/config.py": 'API_KEY = "sk-9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c"\n'},
+        {"app/core/config.py": f'API_KEY = "sk-{secrets.token_hex(16)}"\n'},
     )
     assert result["blockers"], "真实形状的密钥必须拦住"
     assert any("config.py" in b for b in result["blockers"])
@@ -72,7 +73,7 @@ def test_fake_key_in_tests_is_not_a_blocker(tmp_path: Path) -> None:
 
     result2 = _scan(
         tmp_path / "second",
-        {"tests/test_other.py": 'api_key="sk-9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c"\n'},
+        {"tests/test_other.py": f'api_key="sk-{secrets.token_hex(16)}"\n'},
     )
     assert not result2["blockers"], "测试范围内的可疑值不直接拦"
     assert any("test_other.py" in w for w in result2["warns"]), "但必须提醒人工确认"
@@ -165,7 +166,7 @@ def test_git_scan_includes_chinese_filenames(tmp_path: Path) -> None:
     """Exercise Git's real path quoting, which previously hid Chinese documents."""
     document = tmp_path / "说明.md"
     document.write_text(
-        'API_KEY = "sk-9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c"', encoding="utf-8"
+        f'API_KEY = "sk-{secrets.token_hex(16)}"', encoding="utf-8"
     )
     for args in (("init",), ("config", "core.quotePath", "true"), ("add", "说明.md")):
         subprocess.run(["git", *args], cwd=tmp_path, check=True, capture_output=True)
@@ -178,7 +179,7 @@ def test_git_scan_includes_chinese_filenames(tmp_path: Path) -> None:
 def test_secret_reports_redact_values_and_ignore_neighboring_comments(
     tmp_path: Path,
 ) -> None:
-    key = "sk-9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c"
+    key = "sk-" + secrets.token_hex(16)
     result = _scan(tmp_path, {"app.py": f'API_KEY = "{key}"  # test the connection\n'})
     assert result["blockers"], "A neighboring 'test' comment must not hide a credential"
     assert key not in json.dumps(result)
@@ -205,6 +206,25 @@ def test_config_backups_and_sqlite_sidecars_are_blocked(tmp_path: Path) -> None:
     )
     assert any("nested/.env.bak" in item for item in result["blockers"])
     assert any("backup.sqlite3-wal" in item for item in result["blockers"])
+
+
+def test_index_check_reads_staged_snapshot_not_worktree(tmp_path: Path) -> None:
+    path = tmp_path / "配置.md"
+    secret = "github_pat_" + "a9" * 35
+    path.write_text(secret, encoding="utf-8")
+    for args in (("init",), ("add", "配置.md")):
+        subprocess.run(["git", *args], cwd=tmp_path, check=True, capture_output=True)
+    path.write_text("已清理", encoding="utf-8")
+    result = checker.scan(argparse.Namespace(root=tmp_path, name=[], staged=True))
+    assert any("配置.md" in item for item in result["blockers"])
+    assert secret not in json.dumps(result)
+    assert not _scan(tmp_path, {})["blockers"]
+
+
+@pytest.mark.parametrize("name", ["old.ymbackup", "user/.secrets.env", "cert.pfx", "nested/app.sqlite"])
+def test_private_artifacts_block_publication(tmp_path: Path, name: str) -> None:
+    result = _scan(tmp_path, {name: "local"})
+    assert any(name in item for item in result["blockers"])
 
 
 pytestmark = pytest.mark.integration

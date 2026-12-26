@@ -344,6 +344,8 @@ class SessionDetail(BaseModel):
     last_active_at: datetime | None = None
     created_at: datetime
     updated_at: datetime
+    reported_tokens: int = 0
+    history_tokens: int = 0
     messages: list[MessageOut] = Field(default_factory=list)
     messages_total: int = Field(default=0, description="消息总数（可能多于本次返回的条数）")
     messages_truncated: bool = Field(
@@ -367,6 +369,9 @@ class SessionCreate(BaseModel):
     llm_provider_id: int | None = Field(
         default=None,
         description="用哪个模型配置。不传则用该用户的默认模型；一个都没有时会话仍会创建，但要先配好模型才能对话",
+    )
+    prompt_preset_id: int | None = Field(
+        default=None, gt=0, description="本会话单独使用的提示词预设，省略时跟随全局默认"
     )
     title: str | None = Field(default=None, max_length=200, description="会话标题（默认取角色卡名）")
     greeting_index: int | None = Field(
@@ -509,6 +514,21 @@ class BranchToggleResult(BaseModel):
 
     enabled: bool
     branch: dict[str, Any] = Field(default_factory=dict, description="更新后的世界线组状态")
+
+
+class MessageSearch(BaseModel):
+    """当前会话内的原文检索。关键词只放请求体，避免写进 URL。"""
+
+    query: str = Field(min_length=1, max_length=100)
+    before_id: int | None = Field(default=None, gt=0)
+
+    @field_validator("query")
+    @classmethod
+    def clean_query(cls, value: str) -> str:
+        value = value.strip()
+        if not value or "\x00" in value:
+            raise ValueError("请填写有效的查找内容")
+        return value
 
 
 class MessageCreate(BaseModel):

@@ -46,6 +46,13 @@ out = {}
 with TestClient(app) as c:
     health = c.get("/health").json()
     out["health"] = health["status"]
+    # /health 只检查向量库连接，不能发现分词器与 ONNX 推理不兼容的问题。
+    probe = c.post("/api/v1/system/vector-store/selftest")
+    result = (probe.json().get("data") or {}) if probe.is_success else {}
+    out["retrieval"] = bool(
+        result.get("status") == "ok" and result.get("queries")
+        and result["queries"][0].get("hits")
+    )
     out["db_detail"] = health["components"]["database"]["detail"]
 
     r = c.post("/api/v1/auth/register", json={
@@ -169,6 +176,7 @@ def main() -> int:
 
         checks: list[tuple[bool, str]] = [
             (payload.get("health") == "ok", "整体健康状态为 ok"),
+            (payload.get("retrieval") is True, "本地嵌入推理、写入和检索成功"),
             ((payload.get("db_detail") or {}).get("backend") == "sqlite", "探活报 backend=sqlite"),
             (bool((payload.get("db_detail") or {}).get("server")), "探活报出了 sqlite 版本"),
             (payload.get("register") == 201, "全新库里注册成功（说明表被自动建出来了）"),

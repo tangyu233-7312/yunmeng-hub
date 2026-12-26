@@ -3,23 +3,24 @@
 
    ★ 请求日志是这个界面「用来测试功能」的关键部分：
      它把每一次 API 调用的方法、路径、状态码、耗时、
-     以及**原始请求体与原始响应体**都摊开给你看。
+     以及请求编号显示在抽屉里。
      这样界面上任何一个操作，你都能立刻看到它到底发了什么、后端回了什么。
    ============================================================ */
 
 // ★ 用裸名导入（hne/*），真实 URL 由 index.html 里的 importmap 决定，
 //   并且带版本号。原因见 index.html 顶部与 js/boot.js 的说明。
 import { api, auth, onRequestLogged, session } from 'hne/api';
-import { $, $$, esc, mount, safeJson, toastErr, toastOk } from 'hne/ui';
+import { $, $$, esc, modal, mount, toastErr, toastOk } from 'hne/ui';
+import { icon, loadReading, readingDialog } from 'hne/folio';
 // ★ 诊断收集要在**最早的时机**挂上：它监听所有请求，晚一步就漏掉启动期的失败。
 import { initDiagnostics } from 'hne/diagnostics';
 import { showAbout } from 'hne/about';
 import { renderAuth } from 'hne/auth';
 import { renderCards } from 'hne/cards';
 import { renderBooks } from 'hne/books';
-import { renderChat } from 'hne/chat';
+import { openCreateDialog, renderChat } from 'hne/chat';
 import { renderProviders } from 'hne/providers';
-import { applyPluginTheme, renderPlugins } from 'hne/plugins';
+import { applyPluginTheme, bindThemes, renderPlugins } from 'hne/plugins';
 import { renderPresets } from 'hne/presets';
 import { renderStorage } from 'hne/storage';
 
@@ -66,17 +67,97 @@ let currentRoute = 'chat';
  */
 let routeAbort = null;
 
+// 主菜单、会话抽屉互斥，切页和窗口放大后恢复常规布局。
+function drawer(name = '') {
+  document.body.dataset.drawer = name;
+  $('#rail-toggle').setAttribute('aria-expanded', String(name === 'rail'));
+  $('#session-toggle').setAttribute('aria-expanded', String(name === 'sessions'));
+  if (name) {
+    if (!$('#reqlog').hidden) $('#reqlog-close').click();
+    const target = name === 'rail' ? '#nav .active' : '#shelf-close';
+    $(target)?.focus({ preventScroll: true });
+  }
+}
+
+function bindChrome() {
+  view.addEventListener('error', ({ target }) => {
+    if (target.matches?.('img.portrait')) target.remove();
+  }, true);
+  const hamburger = $('#rail-toggle');
+  const sessions = $('#session-toggle');
+  hamburger.innerHTML = icon('menu', 22);
+  sessions.innerHTML = icon('list', 21);
+  for (const [btn, name] of [[hamburger, 'rail'], [sessions, 'sessions']]) {
+    btn.addEventListener('click', () => drawer(document.body.dataset.drawer === name ? '' : name));
+  }
+  $('.rail-scrim').addEventListener('click', () => drawer());
+  matchMedia('(max-width: 860px)').addEventListener('change', () => drawer());
+  for (const btn of $$('#nav .nav-item')) {
+    btn.insertAdjacentHTML('afterbegin', icon(btn.dataset.route, 22));
+  }
+  for (const [key, symbol] of Object.entries({ reading: 'palette', reqlog: 'log', about: 'about', logout: 'logout' })) {
+    const btn = $('#btn-' + key);
+    const label = btn.textContent;
+    btn.setAttribute('aria-label', label);
+    btn.title ||= label;
+    btn.innerHTML = icon(symbol, 19) + `<span>${label}</span>`;
+  }
+  $('#btn-reading').addEventListener('click', () => readingDialog(modal, bindThemes));
+  $('.topbar-right').addEventListener('click', () => drawer(), true);
+  document.addEventListener('keydown', async e => {
+    if (e.defaultPrevented || e.isComposing || $('#modal-root .modal-mask') || !session.isLoggedIn) return;
+    if (e.key === 'Escape') {
+      if (document.body.dataset.drawer) {
+        (document.body.dataset.drawer === 'rail' ? hamburger : sessions).focus();
+        drawer();
+      } else if (!$('#reqlog').hidden) $('#reqlog-close').click();
+      else if (document.body.classList.contains('reading-only')) $('[data-act=focus]')?.click();
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k' && !e.altKey) {
+      e.preventDefault();
+      if (currentRoute !== 'chat') await navigate('chat');
+      if (currentRoute !== 'chat' || !session.isLoggedIn) return;
+      if (!$('#reqlog').hidden) $('#reqlog-close').click();
+      if (document.body.classList.contains('reading-only')) $('[data-act=focus]')?.click();
+      if (matchMedia('(max-width: 860px)').matches) drawer('sessions');
+      $('#session-search')?.select();
+    }
+  });
+  view.addEventListener('click', async e => {
+    const start = e.target.closest('button[data-start-card]');
+    if (start) {
+      start.disabled = true;
+      try {
+        await openCreateDialog(view, routeAbort.signal, {
+          cardId: Number(start.dataset.startCard),
+          onCreated: sessionId => navigate('chat', { sessionId }),
+        });
+      } finally {
+        start.disabled = false;
+      }
+      return;
+    }
+    const route = e.target.closest('button[data-jump]')?.dataset.jump;
+    if (route) navigate(route);
+  });
+  window.addEventListener('hne-close-drawer', () => drawer());
+}
+
 function showChrome(loggedIn) {
   document.getElementById('topbar').hidden = !loggedIn;
   if (!loggedIn) return;
 
   const user = session.user;
-  $('#user-chip').textContent = user ? `${user.username}（#${user.id}）` : '';
+  $('#user-chip').textContent = user?.username || '';
+  $('#user-chip').title = user ? `${user.username}（#${user.id}）` : '';
+  loadReading(user?.id);
 
   // 顶栏的监听器也只绑一次，避免重复绑定导致一次点击触发多次
   if (showChrome.bound) return;
   showChrome.bound = true;
+  bindChrome();
 
+  $('#btn-home').addEventListener('click', () => navigate('chat', { home: true }));
   $('#nav').addEventListener('click', (e) => {
     const btn = e.target.closest('button[data-route]');
     if (btn) navigate(btn.dataset.route);
@@ -89,26 +170,34 @@ function showChrome(loggedIn) {
 }
 
 function highlightNav() {
-  $$('#nav .nav-item').forEach((b) =>
-    b.classList.toggle('active', b.dataset.route === currentRoute),
-  );
+  for (const b of $$('#nav .nav-item')) {
+    const current = b.dataset.route === currentRoute;
+    b.classList.toggle('active', current);
+    if (current) b.setAttribute('aria-current', 'page');
+    else b.removeAttribute('aria-current');
+  }
   document.title = `${ROUTES[currentRoute]?.title || ''} · 云梦枢`;
 }
 
-function navigate(route) {
+function navigate(route, options = {}) {
   if (!ROUTES[route]) route = 'cards';
 
   // 先摘掉上一个页面的所有监听器，再渲染新页面
   if (routeAbort) routeAbort.abort();
   routeAbort = new AbortController();
 
+  const signal = routeAbort.signal;
   currentRoute = route;
+  document.body.dataset.page = route;
+  document.body.classList.remove('reading-only');
+  drawer();
+  window.scrollTo(0, 0);
   highlightNav();
 
-  ROUTES[route]
-    .render(view, { signal: routeAbort.signal })
+  return ROUTES[route]
+    .render(view, { ...options, signal })
     .catch((err) => {
-      if (routeAbort.signal.aborted) return; // 已经切走了，忽略旧页面的报错
+      if (signal.aborted) return; // 已经切走了，忽略旧页面的报错
       mount(
         view,
         `<div class="alert danger">渲染失败：${esc(err.message || String(err))}</div>`,
@@ -152,11 +241,6 @@ function initRequestLog() {
     renderLog();
   });
 
-  // 键盘用户可以按 Esc 关掉抽屉（和弹窗的操作习惯保持一致）
-  document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && !panel.hidden) setOpen(false);
-  });
-
   function renderLog() {
     countEl.textContent = logEntries.length ? `${logEntries.length} 条` : '暂无';
     if (!logEntries.length) {
@@ -194,22 +278,20 @@ function initRequestLog() {
       bodyEl.innerHTML = `
         ${entry.requestId ? `<div><b>request_id</b> ${esc(entry.requestId)}</div>` : ''}
         ${entry.error ? `<div style="color:#ef6d5a"><b>网络错误</b> ${esc(entry.error)}</div>` : ''}
-        ${
-          entry.requestBody !== undefined
-            ? `<div class="mt8"><b>请求体</b>\n${esc(safeJson(entry.requestBody))}</div>`
-            : ''
-        }
-        ${
-          entry.responseBody !== undefined
-            ? `<div class="mt8"><b>响应体</b>\n${esc(safeJson(entry.responseBody))}</div>`
-            : ''
-        }`;
+        ${entry.code ? `<div>结果 ${esc(entry.code)}</div>` : ''}
+        <div class="mt8 faint">已隐藏请求与响应正文及查询参数。</div>`;
       bodyEl.classList.remove('hidden');
     } else {
       bodyEl.classList.add('hidden');
     }
   });
 
+  window.addEventListener('hne-session-end', () => {
+    logEntries.length = 0;
+    renderLog();
+    setOpen(false);
+    routeAbort?.abort();
+  });
   onRequestLogged((entry) => {
     logEntries.unshift(entry);
     if (logEntries.length > MAX_LOG) logEntries.length = MAX_LOG;
@@ -231,6 +313,11 @@ async function start() {
 
   if (!session.isLoggedIn) {
     topbar.hidden = true;
+    document.body.dataset.page = 'auth';
+    document.body.classList.remove('reading-only');
+    drawer();
+    currentRoute = 'chat';
+    loadReading(null);
     renderAuth(view, {
       onLoggedIn: async () => {
         showChrome(true);

@@ -1,5 +1,3 @@
-"""Independent business rules; see docs/测试计划.md for risk and scope."""
-
 from __future__ import annotations
 
 import json
@@ -11,6 +9,7 @@ import httpx
 
 import pytest
 
+from tests.unit.mock_provider import mock_provider
 
 from app.llm import (
     ChatMessage,
@@ -43,7 +42,8 @@ def capture_payload(
         captured["json"] = json.loads(request.content)
         return httpx.Response(200, json=OK_BODY)
 
-    provider = create_provider(
+    provider = mock_provider(
+        handler,
         provider_type="openai_compatible",
         base_url="https://mock.example.com/v1",
         api_key="k",
@@ -52,7 +52,6 @@ def capture_payload(
         extra_params=default_params,
         max_retries=0,
     )
-    provider._client = httpx.Client(transport=httpx.MockTransport(handler), timeout=30)
     provider.chat(ChatRequest(messages=[ChatMessage.user("hi")], **request_kwargs))
     return captured["json"]
 
@@ -179,7 +178,8 @@ def test_400_error_with_reasoning_effort_gets_actionable_hint() -> None:
             },
         )
 
-    provider = create_provider(
+    provider = mock_provider(
+        handler,
         provider_type="openai_compatible",
         base_url="https://mock.example.com/v1",
         api_key="k",
@@ -187,7 +187,6 @@ def test_400_error_with_reasoning_effort_gets_actionable_hint() -> None:
         extra_params=GenerationParams(reasoning_effort="high"),
         max_retries=0,
     )
-    provider._client = httpx.Client(transport=httpx.MockTransport(handler), timeout=30)
 
     with pytest.raises(LLMBadRequestError) as exc_info:
         provider.chat(ChatRequest(messages=[ChatMessage.user("hi")]))
