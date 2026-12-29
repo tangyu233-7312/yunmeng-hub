@@ -67,6 +67,14 @@ def test_console_without_trailing_slash_redirects(client: TestClient) -> None:
         ("/console/css/styles.css", "text/css"),
         ("/console/css/edition.css", "text/css"),
         ("/console/js/folio.js", "javascript"),
+        ("/console/js/game.js", "javascript"),
+        ("/console/js/game-art.js", "javascript"),
+        ("/console/js/game-world.js", "javascript"),
+        ("/console/examples/game-travel.json", "application/json"),
+        ("/console/css/game.css", "css"),
+        ("/console/css/library.css", "css"),
+        ("/console/css/workspace.css", "css"),
+        ("/console/js/workspace.js", "javascript"),
         ("/console/img/cloudline.webp", "image/webp"),
         ("/console/js/boot.js", "javascript"),
         ("/console/js/app.js", "javascript"),
@@ -117,6 +125,10 @@ def test_console_index_is_not_cacheable(client: TestClient) -> None:
     """入口页必须 no-store：它揣着 importmap 的版本号，缓存住就全错了。"""
     response = client.get("/console/")
     assert "no-store" in response.headers["cache-control"]
+    probe = client.head("/console/")
+    assert probe.status_code == 200 and not probe.content
+    assert probe.headers["X-HNE-Web-Version"] == response.headers["X-HNE-Web-Version"]
+    assert "no-store" in probe.headers["cache-control"]
 
 
 def test_console_module_urls_are_versioned(client: TestClient) -> None:
@@ -142,6 +154,10 @@ def test_console_module_urls_are_versioned(client: TestClient) -> None:
         "hne/cards",
         "hne/books",
         "hne/chat",
+        "hne/workspace",
+        "hne/game",
+        "hne/game-art",
+        "hne/game-world",
         "hne/providers",
         "hne/presets",
         # 插件页（第五步新增）。★ 加前端模块时这里也要跟着加 ——

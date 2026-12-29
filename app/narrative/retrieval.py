@@ -430,18 +430,22 @@ def _fuse_weighted(candidates: list[Candidate], weight: dict[str, float]) -> Non
     lexical = [c.lexical_score for c in candidates if c.lexical_score is not None]
     semantic = [c.semantic_score for c in candidates if c.semantic_score is not None]
 
-    def _norm(value: float | None, values: list[float]) -> float:
-        if value is None or not values:
+    def bounds(values):
+        return (min(values), max(values)) if values else (0.0, 0.0)
+
+    def _norm(value: float | None, span: tuple[float, float]) -> float:
+        if value is None:
             return 0.0
-        low, high = min(values), max(values)
+        low, high = span
         if high - low <= 1e-9:
             return 1.0  # 只有一个值（或全相等）：给满分，免得整路被压成 0
         return (value - low) / (high - low)
 
+    lexical_bounds, semantic_bounds = bounds(lexical), bounds(semantic)
     for c in candidates:
         c.fusion = (
-            weight["keyword"] * _norm(c.lexical_score, lexical)
-            + weight["semantic"] * _norm(c.semantic_score, semantic)
+            weight["keyword"] * _norm(c.lexical_score, lexical_bounds)
+            + weight["semantic"] * _norm(c.semantic_score, semantic_bounds)
         )
 
 
@@ -455,7 +459,13 @@ def bigrams(text: str) -> set[str]:
 
 def overlap_ratio(query: str, text: str) -> float:
     """查询与文本的词面重叠率（Dice 系数，0~1）。"""
-    left, right = bigrams(query), bigrams(text)
+    return _overlap(bigrams(query), text)
+
+
+def _overlap(left: set[str], text: str) -> float:
+    if not left:
+        return 0.0
+    right = bigrams(text)
     if not left or not right:
         return 0.0
     return 2 * len(left & right) / (len(left) + len(right))
@@ -525,8 +535,9 @@ def rerank(
         "semantic": max((float(c.semantic_score or 0.0) for c in candidates), default=0.0),
     }
     top = max((c.fusion for c in candidates), default=0.0)
+    query_grams = bigrams(query)
     for candidate in candidates:
-        candidate.overlap = overlap_ratio(query, candidate.text)
+        candidate.overlap = _overlap(query_grams, candidate.text)
         fused = (candidate.fusion / top) if top > 0 else 0.0
 
         if mode == RERANK_OFF:

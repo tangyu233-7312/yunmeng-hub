@@ -369,12 +369,18 @@ def prepare_context(
         )
         final = head_part + body_part
 
-    if summary_text:
-        summary_tokens = estimate_tokens(summary_text) + PER_MESSAGE_OVERHEAD
+    # 常规装配已分别计过头部、尾注和保留的每一条消息。摘要额外包含标题。
+    # 深度注入可能改写角色并增加协议声明，截断也会改变文本，按实际发送内容核算。
+    if depth_messages or system_truncated:
+        estimated = estimate_messages_tokens(final)
+    else:
+        estimated = head_tokens + used + tail_tokens
+        if summary_text:
+            estimated += estimate_message_tokens(final[len(system_msgs)])
 
     return ContextPlan(
         messages=final,
-        estimated_tokens=estimate_messages_tokens(final),
+        estimated_tokens=estimated,
         input_budget=budget.input_budget,
         history_kept=len(kept),
         history_dropped=len(dropped),
@@ -414,11 +420,11 @@ def inject_depth_messages(
 
     notes: list[str] = []
     total = len(dialogue)
-    # (下标, 顺序权重, 消息)；顺序权重保证同一深度的多条保持原相对次序
-    inserts: list[tuple[int, int, ChatMessage]] = []
+    # 同一位置按源顺序收集，只对不同的插入点排序。
+    inserts: dict[int, list[ChatMessage]] = {}
     downgraded = 0
 
-    for order, (depth, message) in enumerate(depth_messages):
+    for depth, message in depth_messages:
         # 目标下标：从末尾往前数 depth 条。夹到 [0, total]，
         # 这样"深度超过历史长度"会插在最前面，而不是越界或丢失。
         index = total - max(0, int(depth))
@@ -433,13 +439,16 @@ def inject_depth_messages(
             content = f"{DEPTH_SYSTEM_HEADER}\n{content}"
             role = "user"
             downgraded += 1
-        inserts.append((index, order, ChatMessage(role=role, content=content)))
+        inserts.setdefault(index, []).append(ChatMessage(role=role, content=content))
 
-    # 从后往前插，这样前面的下标不会被后面的插入挤位
-    inserts.sort(key=lambda item: (item[0], item[1]), reverse=True)
-    merged = list(dialogue)
-    for index, _order, message in inserts:
-        merged.insert(index, message)
+    # 分段拼接，避免每插入一个块都要搬动后面的整个历史。
+    merged: list[ChatMessage] = []
+    start = 0
+    for index in sorted(inserts):
+        merged.extend(dialogue[start:index])
+        merged.extend(inserts[index])
+        start = index
+    merged.extend(dialogue[start:])
 
     if downgraded:
         notes.append(
@@ -452,14 +461,22 @@ def inject_depth_messages(
 
 def _truncate_to_tokens(text: str, limit: int) -> str:
     """按估算 token 数截断文本（从尾部丢，保留开头的人设部分）。"""
-    if estimate_tokens(text) <= limit:
+    # 以四分之一 token 计量，等价于 estimate_tokens 的非 CJK 总数向上取整。
+    # 预算最多容纳 4 * limit 个字符，不扫描超长设定中必然被舍弃的后缀。
+    left = max(0, limit * 4)
+    cursor = 0
+    for run in _CJK_RUN.finditer(text, 0, min(len(text), left)):
+        gap = run.start() - cursor
+        if gap >= left:
+            break
+        left -= gap
+        chars = min(run.end() - run.start(), left // 4)
+        cursor = run.start() + chars
+        if cursor < run.end():
+            left = 0
+            break
+        left -= chars * 4
+    cut = cursor + left
+    if cut >= len(text):
         return text
-    # 二分查找：估算函数不具备可逆性，用逼近的方式找切点
-    low, high = 0, len(text)
-    while low < high:
-        mid = (low + high + 1) // 2
-        if estimate_tokens(text[:mid]) <= limit:
-            low = mid
-        else:
-            high = mid - 1
-    return text[:low].rstrip() + "\n……（设定过长已截断）"
+    return text[:cut].rstrip() + "\n……（设定过长已截断）"

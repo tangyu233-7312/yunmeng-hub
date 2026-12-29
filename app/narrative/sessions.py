@@ -21,13 +21,13 @@ from typing import Any
 
 from loguru import logger
 from sqlalchemy import func, or_, select
-from sqlalchemy.orm import Session, load_only
+from sqlalchemy.orm import Session, defer, load_only
 
 from app.core.exceptions import BadRequestError, NotFoundError
 from app.narrative import branch as branch_mod
 from app.narrative import dice as dice_mod
 from app.narrative import plugin_runtime
-from app.narrative import presets
+from app.narrative import display, presets
 from app.narrative import state as state_mod
 from app.narrative import card_state as card_state_mod
 from app.narrative import state_schema as state_schema_mod
@@ -75,13 +75,15 @@ def now() -> datetime:
 # ==================================================================
 #  查询
 # ==================================================================
-def get_owned_session(db: Session, user_id: int, session_id: int) -> NarrativeSession:
+def get_owned_session(
+    db: Session, user_id: int, session_id: int, *, display_only: bool = False
+) -> NarrativeSession:
     """取会话，且必须属于该用户；否则 404（见模块文档的越权规则）。"""
-    row = db.scalar(
-        select(NarrativeSession).where(
-            NarrativeSession.id == session_id, NarrativeSession.user_id == user_id
-        )
-    )
+    s = NarrativeSession
+    stmt = select(s).where(s.id == session_id, s.user_id == user_id)
+    if display_only:
+        stmt = stmt.options(load_only(s.id, s.kind, s.user_id, s.prompt_preset_id))
+    row = db.scalar(stmt)
     if row is None:
         raise NotFoundError("会话不存在", detail={"session_id": session_id})
     return row
@@ -207,7 +209,7 @@ def _session_warnings(session: NarrativeSession) -> list[str]:
     # ★ 只有"叙事会话"才提示"人设丢了"；纯聊天本来就没有角色卡（那是用户主动选的）
     if session.character_card_id is None and not is_pure_chat(session):
         warnings.append("关联的角色卡已被删除，对话将不再注入人设设定")
-    if session.llm_provider_id is None:
+    if session.llm_provider_id is None and not session.game_rev:
         warnings.append("尚未选择模型配置（或原配置已被删除），无法继续对话")
     if session.timeline_warning:
         warnings.append(session.timeline_warning)
@@ -256,6 +258,16 @@ def list_sessions(
     rows = list(
         db.scalars(
             select(NarrativeSession)
+            .options(load_only(
+                NarrativeSession.id, NarrativeSession.kind, NarrativeSession.title,
+                NarrativeSession.status, NarrativeSession.character_card_id,
+                NarrativeSession.llm_provider_id, NarrativeSession.message_count,
+                NarrativeSession.branch_group_id, NarrativeSession.branch_label,
+                NarrativeSession.branch_index, NarrativeSession.total_tokens,
+                NarrativeSession.last_active_at, NarrativeSession.created_at,
+                NarrativeSession.updated_at, NarrativeSession.timeline_warning,
+                NarrativeSession.game_rev,
+            ))
             .where(*conditions)
             # ★ 排序要能兜住 last_active_at 为 NULL 的会话（刚建但还没说过话），
             #   否则它们会被 MySQL 排到最后甚至随机位置
@@ -273,7 +285,7 @@ def list_sessions(
         db,
         {row.character_card_id for row in rows if row.character_card_id is not None},
     )
-    provider_names = _provider_name_map(db, [row.llm_provider_id for row in rows])
+    provider_names = _provider_name_map(db, user_id, [row.llm_provider_id for row in rows])
     # ★ 轮次：界面上显示"N 轮"而不是"N 条消息"（用户 2026-10-13 的要求）。
     #   一次查询算完这一页，避免逐行去数。
     rounds = round_count_map(db, [row.id for row in rows])
@@ -288,6 +300,7 @@ def list_sessions(
 
     items = [
         SessionBrief(
+            game_enabled=bool(row.game_rev),
             id=row.id,
             title=row.title,
             status=row.status,
@@ -343,7 +356,7 @@ def _branch_line_counts(
     return {int(gid): int(n) for gid, n in rows if gid is not None}
 
 
-def _provider_name_map(db: Session, provider_ids: list[int | None]) -> dict:
+def _provider_name_map(db: Session, user_id: int, provider_ids: list[int | None]) -> dict:
     """批量只取列表展示所需的模型配置字段。
 
     键分别用于别名与模型名；不加载连接地址和 API 密钥等无关字段。
@@ -354,13 +367,24 @@ def _provider_name_map(db: Session, provider_ids: list[int | None]) -> dict:
     out: dict = {}
     rows = db.execute(
         select(LLMProvider.id, LLMProvider.name, LLMProvider.model_name).where(
-            LLMProvider.id.in_(ids)
+            LLMProvider.user_id == user_id, LLMProvider.id.in_(ids)
         )
     ).all()
     for provider_id, name, model_name in rows:
         out[provider_id] = name
         out[("model", provider_id)] = model_name
     return out
+
+
+def reading_query(session_id: int):
+    """阅读页不加载回退快照、请求标识与内部用量详情。"""
+    return (
+        select(Message)
+        .options(defer(Message.checkpoint_json), defer(Message.request_key),
+                 defer(Message.state_meta_json), defer(Message.usage_json))
+        .where(Message.session_id == session_id)
+        .order_by(Message.id.desc())
+    )
 
 
 def get_messages(
@@ -379,14 +403,7 @@ def get_messages(
         select(func.count()).select_from(Message).where(Message.session_id == session_id)
     ) or 0
 
-    rows = list(
-        db.scalars(
-            select(Message)
-            .where(Message.session_id == session_id)
-            .order_by(Message.id.desc())
-            .limit(limit)
-        ).all()
-    )
+    rows = list(db.scalars(reading_query(session_id).limit(limit)))
     rows.reverse()
     return rows, total, total > len(rows)
 
@@ -463,156 +480,6 @@ def _memory_summary_state(session: Any, messages: list[Any], rounds: int) -> dic
     }
 
 
-# ==================================================================
-#  酒馆正则：显示层（markdownOnly 那批）按需渲染
-# ==================================================================
-def regex_display_html(
-    db: Session,
-    session: NarrativeSession,
-    message: Any,
-    *,
-    depth: int | None = None,
-) -> tuple[str, str, str]:
-    """把一条消息按预设的**显示层正则**渲染成 HTML 卡片（酒馆的"美化"）。
-
-    ==================== 为什么是"按需"而不是随列表返回 ====================
-    实测这份预设的美化脚本把一条 422 字符的消息变成 **74,137 字符**
-    —— 因为每条脚本都内联一大段 `<style>`（膨胀 176 倍）。
-    200 条消息就是 ~14 MB，随列表一起返回会把接口拖垮、也会让首屏卡住。
-
-    ★ 而且这与酒馆本身一致：`markdownOnly` 的脚本是在**渲染那一刻**跑的，
-      **不改存下来的数据**。本系统把"存"和"看"分得更清楚：
-      数据库里永远是模型原话，界面要看清干净/美化过的样子时才来算。
-
-    ==================== 只跑显示层 ====================
-    这里 `is_markdown=True`，所以命中的是 `markdownOnly` 与"两个都开"的脚本；
-    `promptOnly` 的（剥标签那批）**不会**跑 —— 它们改的是发给模型的内容，
-    由装配层负责（`tavern_regex.apply_to_plan`）。
-
-    返回 `(正文HTML, 思考HTML, 说明)`。正文 HTML 为空表示"没有可渲染的美化结果"
-    （界面保持原样显示）；说明用于界面如实告知（例如"这份预设没有显示层脚本"）。
-    """
-    from app.narrative import tavern_regex
-
-    row = _effective_preset_row(db, session)
-    if row is None:
-        return "", "", "这条会话没有生效的提示词预设，没有可用的显示层正则。"
-    cfg = presets.from_config(getattr(row, "config", None) or {})
-    extensions = getattr(cfg, "raw_extensions", None) or {}
-    scripts = tavern_regex.load_scripts(extensions)
-    if not scripts:
-        return "", "", "这份预设里没有正则脚本，界面保持原样。"
-
-    body = str(getattr(message, "content", "") or "")
-    if not body.strip():
-        return "", "", "这条消息是空的，没什么可渲染的。"
-
-    placement = (
-        tavern_regex.PLACEMENT_USER_INPUT
-        if str(getattr(message, "role", "")) == "user"
-        else tavern_regex.PLACEMENT_AI_OUTPUT
-    )
-    html, stats = tavern_regex.apply_to_text(
-        body,
-        extensions,
-        placement=placement,
-        is_markdown=True,
-        depth=depth,
-    )
-    # 思考过程也过一遍（预设里有针对 REASONING 的美化/折叠）
-    reasoning = str(getattr(message, "reasoning", "") or "")
-    reasoning_html = ""
-    if reasoning:
-        reasoning_html, _ = tavern_regex.apply_to_text(
-            reasoning,
-            extensions,
-            placement=tavern_regex.PLACEMENT_REASONING,
-            is_markdown=True,
-            depth=depth,
-        )
-
-    if stats.replacements:
-        note = f"跑了 {stats.scripts_run} 条显示层正则，替换 {stats.replacements} 处"
-    else:
-        note = "这份预设的显示层正则没有匹配到这条消息（看起来就是原样）"
-    if stats.errors:
-        note += "；部分正则没能执行：" + "；".join(stats.errors[:3])
-    return html, reasoning_html, note
-
-
-def _effective_preset_row(db: Session, session: NarrativeSession) -> Any:
-    """取这条会话**实际生效**的预设行（会话绑定 > 全局默认）。
-
-    ★ 必须与装配时用的是同一份，否则"界面美化的样子"与"实际发出去的内容"
-      来自两套规则，用户会看到自相矛盾的结果。
-    """
-    if session.prompt_preset_id:
-        row = db.get(PromptPreset, session.prompt_preset_id)
-        if row is not None:
-            return row
-    return db.scalar(
-        select(PromptPreset).where(
-            PromptPreset.user_id == session.user_id,
-            PromptPreset.is_active.is_(True),
-        )
-    )
-
-
-def regex_view_state(db: Session, session: NarrativeSession) -> dict[str, Any] | None:
-    """这条会话生效预设的显示层正则状态（**公开入口**）。
-
-    ★ 为什么要有它：批量美化接口（默认美化）也要报同一套状态，
-      而"取生效预设行"这件事必须只有一份实现 —— 否则
-      「会话详情的 regex_view」与「批量美化返回的 state」可能给出不同答案，
-      用户就会看到自相矛盾的界面。内部实现仍是 `_regex_view_state`。
-    """
-    return _regex_view_state(_effective_preset_row(db, session))
-
-
-def _regex_view_state(row: Any) -> dict[str, Any] | None:
-    """这份预设的显示层正则能不能用（界面据此决定显不显示「看美化」入口）。
-
-    ★ 逐项如实报告，而不是只给一个 bool：
-      · `display_count`  —— 显示层脚本条数（0 = 没有可美化的，界面不该给按钮）
-      · `prompt_count`   —— 只发送层的条数（那些**不**影响界面，但用户该知道它们在跑）
-      · `unwired`        —— 作用于我们没接钩子的 placement 的脚本（不生效，要说出来）
-      · `unsupported`    —— 支持不了的（如 substituteRegex≠0）
-    """
-    from app.narrative import tavern_regex
-
-    if row is None:
-        return None
-    cfg = presets.from_config(getattr(row, "config", None) or {})
-    extensions = getattr(cfg, "raw_extensions", None) or {}
-    scripts = tavern_regex.load_scripts(extensions)
-    if not scripts:
-        return None
-
-    enabled = [s for s in scripts if not s.disabled]
-    # 显示层 = 会跑在"渲染成 HTML"那一遍的脚本（markdownOnly，含两个都开的）。
-    # 只看它是否作用于我们能渲染的两类：模型输出 / 思考过程。
-    display = [
-        s
-        for s in enabled
-        if s.markdown_only
-        and (
-            tavern_regex.PLACEMENT_AI_OUTPUT in s.placement
-            or tavern_regex.PLACEMENT_REASONING in s.placement
-        )
-    ]
-    prompt_only = [s for s in enabled if s.prompt_only and not s.markdown_only]
-    return {
-        "preset_id": getattr(row, "id", None),
-        "total": len(scripts),
-        "enabled": len(enabled),
-        "display_count": len(display),
-        "prompt_count": len(prompt_only),
-        "unwired": tavern_regex.describe_unwired_placements(scripts),
-        "unsupported": tavern_regex.describe_unsupported(scripts),
-        "has_timeout_engine": tavern_regex.HAS_TIMEOUT_ENGINE,
-    }
-
-
 def card_state_panel(db: Session, session: NarrativeSession) -> dict[str, Any]:
     """「卡自带状态」面板要的数据（第二状态存储，**不触发任何模型调用**）。
 
@@ -651,7 +518,7 @@ def card_state_panel(db: Session, session: NarrativeSession) -> dict[str, Any]:
     }
 
 
-def translate_state(db: Session, session: NarrativeSession, messages: list[Any]) -> dict[str, Any]:
+def translate_state(db: Session, session: NarrativeSession, messages: list[Any] | None) -> dict[str, Any]:
     """给「翻译」面板用的状态（**不触发任何模型调用**）。
 
     ★ 与记忆面板同样的口径：把"这一轮要花多少 token"如实算出来给用户看，
@@ -659,14 +526,19 @@ def translate_state(db: Session, session: NarrativeSession, messages: list[Any])
     """
     state = translate_mod.state(session)
     settings = state["settings"]
-    translated = [m for m in messages if translate_mod.loads(getattr(m, "translation_json", None))]
-    spent = sum(
-        int((translate_mod.loads(m.translation_json) or {}).get("tokens") or 0) for m in translated
+    # 分页时不能用本页数量充当全局统计。仅读取有翻译的行，按 ID 流式累加。
+    rows = messages if messages is not None else db.execute(
+        select(Message.id,Message.translation_json).where(
+            Message.session_id == session.id, Message.translation_json.is_not(None)
+        ).order_by(Message.id)
     )
+    translated = spent = 0
     latest = None
-    for row in reversed(messages):
+    for row in rows:
         data = translate_mod.loads(getattr(row, "translation_json", None))
         if data:
+            translated += 1
+            spent += int(data.get("tokens") or 0)
             latest = {
                 "message_id": row.id,
                 "direction": data.get("direction"),
@@ -674,11 +546,10 @@ def translate_state(db: Session, session: NarrativeSession, messages: list[Any])
                 "used_model": bool(data.get("used_model")),
                 "error": data.get("error") or "",
             }
-            break
     state.update(
         {
             "cost_tokens": translate_mod.estimate_cost(settings),
-            "translated_messages": len(translated),
+            "translated_messages": translated,
             "spent_tokens": spent,
             "latest": latest,
             # 可选模型配置（面板里"翻译用哪个模型"的下拉框）
@@ -690,7 +561,7 @@ def translate_state(db: Session, session: NarrativeSession, messages: list[Any])
                     "is_active": bool(row.is_active),
                 }
                 for row in db.scalars(
-                    select(LLMProvider)
+                    select(LLMProvider).options(load_only(LLMProvider.id, LLMProvider.name, LLMProvider.model_name, LLMProvider.is_active))
                     .where(LLMProvider.user_id == session.user_id)
                     .order_by(LLMProvider.id.asc())
                 )
@@ -698,6 +569,24 @@ def translate_state(db: Session, session: NarrativeSession, messages: list[Any])
         }
     )
     return state
+
+
+def _builtin_guard(db: Session, user_id: int) -> dict | None:
+    p = PromptPreset
+    guard = db.execute(select(p.id, p.name, p.config).where(
+        p.user_id == user_id, p.is_builtin.is_(True)
+    )).first()
+    if guard:
+        return {
+            "id": guard.id, "name": guard.name, "from": "builtin",
+            "min_reply_chars": presets.min_reply_chars_of(presets.from_config(guard.config)),
+        }
+    if db.scalar(select(User.builtin_preset_dismissed).where(User.id == user_id)):
+        return None
+    return {
+        "id": None, "name": "内置守卫规则（出厂内容）", "from": "builtin_factory",
+        "min_reply_chars": presets.DEFAULT_MIN_REPLY_CHARS,
+    }
 
 
 def serialize_detail(
@@ -711,7 +600,12 @@ def serialize_detail(
 ) -> SessionDetail:
     provider = None
     if session.llm_provider_id:
-        row = db.get(LLMProvider, session.llm_provider_id)
+        p = LLMProvider
+        row = db.execute(
+            select(p.id, p.name, p.model_name, p.provider_type, p.context_window, p.max_tokens,
+                   p.reasoning_effort, p.stream_enabled, p.fallback_provider_id)
+            .where(p.user_id == session.user_id, p.id == session.llm_provider_id)
+        ).first()
         if row is not None:
             provider = {
                 "id": row.id,
@@ -742,86 +636,15 @@ def serialize_detail(
                 for note in vn_stage["warnings"]:
                     logger.info("VN 舞台提醒 | session_id={} note={}", session.id, note)
 
-    # ---------------- 提示词预设 ----------------
-    # ★ 这里要区分两个概念，否则用户会困惑"我明明没绑，模型行为怎么变了"：
-    #     prompt_preset    —— 这条会话**显式绑定**的预设（可能为空）
-    #     effective_preset —— 实际**生效**的预设（会话绑定 > 全局默认）
-    bound = None
-    if session.prompt_preset_id:
-        row = db.get(PromptPreset, session.prompt_preset_id)
-        if row is not None:
-            bound = {"id": row.id, "name": row.name, "source": row.source_format}
-    effective = None
-    active = db.scalar(
-        select(PromptPreset).where(
-            PromptPreset.user_id == session.user_id,
-            PromptPreset.is_active.is_(True),
-        )
-    )
-    # ★ 这两条分支以前写重了（两个分支结果一模一样），这里合成一条。
-    effective_row = None
-    if bound is not None:
-        effective = {**bound, "from": "session"}
-        effective_row = db.get(PromptPreset, session.prompt_preset_id)
-    elif active is not None:
-        effective = {
-            "id": active.id,
-            "name": active.name,
-            "source": active.source_format,
-            "from": "global_default",
-        }
-        effective_row = active
+    effective_row = display.effective_preset(db, session)
+    bound = effective = None
+    if effective_row is not None:
+        info = {"id": effective_row.id, "name": effective_row.name, "source": effective_row.source_format}
+        bound = info if effective_row.id == session.prompt_preset_id else None
+        effective = {**info, "from": "session" if bound else "global_default"}
+    regex_view = display.DisplayRules(effective_row).state()
 
-    # ---------------- 预设自带的正则脚本：界面要不要给「看美化」入口 ----------------
-    # ★ 为什么由**后端**算：判据是"这份预设里有没有显示层脚本"，
-    #   而这个判断要解析 extensions（1 MB 级别），不能让前端自己猜。
-    #   前端只读这个字段决定显不显示按钮，规则只有一份。
-    regex_view = _regex_view_state(effective_row)
-
-    # ---------------- 内置守卫规则（永远是"追加"，所以单独报一份）----------------
-    # ★ 为什么不混进 effective_preset：
-    #   它会**同时**和用户的预设生效，塞进"生效的预设"这一个字段里，
-    #   界面就没法说清"你绑的是 A，另外还叠加了系统规则 B"。
-    guard = db.scalar(
-        select(PromptPreset).where(
-            PromptPreset.user_id == session.user_id,
-            PromptPreset.is_builtin.is_(True),
-        )
-    )
-    if guard is not None:
-        from app.narrative import presets as presets_mod
-
-        builtin_guard = {
-            "id": guard.id,
-            "name": guard.name,
-            "from": "builtin",
-            "min_reply_chars": presets_mod.min_reply_chars_of(
-                presets_mod.from_config(guard.config)
-            ),
-        }
-    else:
-        # 还没生成可编辑副本 → 用的就是代码里的出厂内容；
-        # 被用户删掉（墓碑位）→ 真的不生效，如实报 null。
-        from app.narrative import presets as presets_mod
-
-        owner = db.get(User, session.user_id)
-        dismissed = bool(getattr(owner, "builtin_preset_dismissed", False)) if owner else False
-        builtin_guard = (
-            None
-            if dismissed
-            else {
-                "id": None,
-                "name": "内置守卫规则（出厂内容）",
-                "from": "builtin_factory",
-                "min_reply_chars": presets_mod.DEFAULT_MIN_REPLY_CHARS,
-            }
-        )
-
-    if pure_chat:
-        # ★ 纯聊天不套任何预设/守卫（提示词走「通用助手」分支，见 build_prompt）。
-        #   这里必须如实报 null：否则界面会显示"生效预设：XX"，
-        #   而实际根本没用到 —— 属于"预览/界面骗人"，本项目零容忍。
-        bound = effective = builtin_guard = None
+    builtin_guard = None if pure_chat else _builtin_guard(db, session.user_id)
 
     # ---------------- 世界线组（对话分支）----------------
     # ★ 延迟导入：branch 模块要调用本模块的 delete_session / 取会话，
@@ -841,6 +664,7 @@ def serialize_detail(
     rounds = count_rounds(summary_rows)
     history_tokens = sum(m.token_count or 0 for m in summary_rows)
     return SessionDetail(
+        game_enabled=bool(session.game_rev),
         id=session.id,
         title=session.title,
         status=session.status,
@@ -869,7 +693,7 @@ def serialize_detail(
         # ★ VN 舞台：卡没开就传 null（界面据此隐藏「舞台」开关）
         vn=vn_stage,
         # ★ 翻译面板：设置 + 可选项 + 已译条数 / 花掉的 token
-        translate=translate_state(db, session, messages),
+        translate=translate_state(db, session, None if messages_truncated else messages),
         message_count=session.message_count,
         # ★ 轮次（一问一答算一轮；口径与 summary.count_rounds 一致）。
         #   按**整条会话**算，不受 messages 被截断影响。
@@ -1055,6 +879,9 @@ def create_session(db: Session, user_id: int, payload) -> NarrativeSession:
     #   但开场白里的 <state> 块仍然要剥掉（绝不能让用户看到原始 JSON）。
     extra = card.extra_data if isinstance(card.extra_data, dict) else {}
     hne_ext = (extra.get("extensions") or {}).get("hne") if isinstance(extra, dict) else None
+    from app.narrative.game.core import initialize
+
+    initialize(session, hne_ext)
     raw_initial = hne_ext.get("initial_state") if isinstance(hne_ext, dict) else None
     if isinstance(raw_initial, dict) and raw_initial:
         initial_state, _init_notes = state_mod.normalize(raw_initial, None, schema)
@@ -1080,7 +907,7 @@ def create_session(db: Session, user_id: int, payload) -> NarrativeSession:
 
         # 开场白里也可以掷骰（卡作者想给一个随机开局时）：与回复走同一套结算，
         # 标签绝不能让用户看到；没有启用骰子插件时只剥标签、不掷。
-        dice_spec = plugin_runtime.dice_spec(plugin_service.load_enabled(db, session.user_id))
+        dice_spec = plugin_runtime.dice_spec(plugin_service.load_enabled(db, session.user_id, kinds=("dice",)))
         greeting, greeting_rolls = dice_mod.resolve_model_rolls(greeting, dice_spec)
 
         message = Message(
@@ -1153,6 +980,8 @@ def update_session(db: Session, user_id: int, session_id: int, payload) -> Narra
         # 换卡只影响**之后**的提示词，已经落库的历史消息不动 ——
         # 否则用户换个角色，整段对话的语气就断成两截了
         card = resolve_character_card(db, user_id, payload.character_card_id)
+        if session.game_rev and session.character_card_id != card.id:
+            raise BadRequestError("本局已绑定游戏规则，请新建会话切换角色卡")
         session.character_card_id = card.id
 
     if "llm_provider_id" in submitted and payload.llm_provider_id is not None:
@@ -1280,35 +1109,6 @@ def get_owned_message(db: Session, session: NarrativeSession, message_id: int) -
             "消息不存在", detail={"message_id": message_id, "session_id": session.id}
         )
     return row
-
-
-def depth_of_message(
-    db: Session, session: NarrativeSession, message: Message
-) -> int:
-    """这条消息的"深度"：**它后面还有几条非 system 消息**（最后一条 = 0）。
-
-    ★ 口径与酒馆一致（script.js:4504 `coreChat.length - index - 1`），
-      也与 `tavern_regex.apply_to_plan` 里算 depth 的方式一致。
-      两者必须一致，否则"装配时跑的正则"与"界面看到的美化"会按不同深度判断，
-      出现"同一条消息在两个地方表现不同"的怪现象。
-
-    ★ 为什么用 count 而不是把整个列表读出来：一条长会话可能有几千条，
-      为了算一个下标去全量加载不值得。
-    ★ 只数 **非 system** 消息：酒馆的深度是在 `coreChat`（已滤掉 system）上算的
-      （script.js:4496 `chat.filter(x => !x.is_system)`）。
-      把 system 也算进来的话，深度会整体偏大，`minDepth`/`maxDepth` 那几条
-      正则就会在错误的层数上生效。
-    """
-    later = db.scalar(
-        select(func.count())
-        .select_from(Message)
-        .where(
-            Message.session_id == session.id,
-            Message.id > message.id,
-            Message.role != "system",
-        )
-    ) or 0
-    return int(later)
 
 
 def delete_messages_from(

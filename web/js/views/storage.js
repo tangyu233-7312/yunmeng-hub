@@ -67,7 +67,7 @@ async function renderRoute(root, signal) {
 
   let state;
   try {
-    state = await readState();
+    state = await readState(signal);
   } catch (err) {
     if (!isCurrent()) return;
     mountError(root, err?.toDisplay ? err.toDisplay() : String(err), () =>
@@ -97,7 +97,8 @@ async function renderRoute(root, signal) {
     </section>`,
   );
   bind(root, state, {
-    onSaved: () => renderRoute(root, viewSignal?.signal),
+    signal,
+    onSaved: () => renderRoute(root, signal),
   });
 }
 
@@ -125,18 +126,22 @@ export async function openStorageDialog({ onSaved } = {}) {
   // ★ 弹窗自己一个信号：它与路由视图是**两个独立实例**，
   //   共用同一个信号会导致"关掉弹窗把页面也 abort 了"这种串台。
   const controller = new AbortController();
+  m.signal.addEventListener('abort', () => controller.abort(), { once: true });
 
   try {
-    const state = await readState();
+    const state = await readState(m.signal);
+    if (m.signal.aborted) return m;
     mount(m.body, bodyHTML(state, { compact: true }));
     bind(m.root, state, {
       signal: controller.signal,
       onSaved: async () => {
         // 存完重新读一遍（口令是否已设、键来源都可能变了）
         try {
-          const fresh = await readState();
+          const fresh = await readState(m.signal);
+          if (m.signal.aborted) return;
+          controller.abort();
           mount(m.body, bodyHTML(fresh, { compact: true }));
-          bind(m.root, fresh, { signal: controller.signal, onSaved });
+          bind(m.root, fresh, { signal: m.signal, onSaved });
         } catch {
           /* 重新读取失败不影响"已保存"这个事实 */
         }
@@ -158,8 +163,8 @@ export async function openStorageDialog({ onSaved } = {}) {
 }
 
 /** 读一次当前状态（两个入口共用）。 */
-async function readState() {
-  return api.get('/system/storage', undefined, { timeoutMs: 15000 });
+async function readState(signal) {
+  return api.get('/system/storage', undefined, { timeoutMs: 15000, signal });
 }
 
 /* ==================================================================
@@ -372,14 +377,24 @@ function bind(scope, state, { signal, onSaved } = {}) {
   //  ★ 这是用户真实要求的（方案 A），也是他真实踩过的坑：
   //    换了个路径 → 登录不上 → 以为"你把我的密码改了"。
   let checkTimer = null;
+  let inspection;
+  signal?.addEventListener('abort', () => {
+    clearTimeout(checkTimer);
+    inspection?.abort();
+  }, { once: true });
   async function checkPath() {
-    if (!pathCheck || !pathInput) return;
+    if (!pathCheck || !pathInput || signal?.aborted) return;
+    clearTimeout(checkTimer);
+    inspection?.abort();
+    inspection = new AbortController();
+    const request = inspection.signal;
     const target = pathInput.value.trim();
     pathCheck.innerHTML = '<span class="faint">正在检查这个路径…</span>';
     try {
-      const info = await api.post('/system/storage/inspect', { path: target });
+      const info = await api.post('/system/storage/inspect', { path: target }, null, { signal: request });
+      if (request.aborted || target !== pathInput.value.trim()) return;
       if (info.level === 'ok') {
-        pathCheck.innerHTML = `✅ 这个文件里有数据：${esc(info.summary)}`;
+        pathCheck.innerHTML = `这个文件里有数据　${esc(info.summary)}`;
         pathCheck.style.color = 'var(--ok,#16a34a)';
       } else {
         pathCheck.innerHTML = `⚠ ${esc(info.warning || info.summary)}`
@@ -388,11 +403,14 @@ function bind(scope, state, { signal, onSaved } = {}) {
       }
     } catch (err) {
       // 体检失败不该挡住保存（后端保存时还会再拦一次）
+      if (request.aborted) return;
       pathCheck.innerHTML = `<span class="faint">（检查失败：${esc(err?.message || '未知')}）</span>`;
     }
   }
   if (pathInput) {
     pathInput.addEventListener('input', () => {
+      inspection?.abort();
+      if (pathCheck) pathCheck.replaceChildren();
       clearTimeout(checkTimer);
       checkTimer = setTimeout(checkPath, 400);
     }, { signal });

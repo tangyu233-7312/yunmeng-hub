@@ -130,6 +130,28 @@ def test_token_estimator_counts_cjk_heavier_than_latin() -> None:
     assert context_manager.estimate_tokens("") == 0
 
 
+@pytest.mark.parametrize("seed", ["路甲乙", "A😀中BC，d", "abc", "甲     甲", "한글123"])
+def test_mixed_script_prefix_and_cost(seed):
+    text = seed * 2200
+    budget = compute_context_budget(context_window=1400, max_output_tokens=512)
+    plan = context_manager.prepare_context([ChatMessage.system(text)], budget=budget)
+    prefix = plan.messages[0].content.split("\n……（设定过长已截断）")[0]
+    target = max(64, budget.input_budget - 8)
+    cut = next(i for i in range(1, len(text)+1) if context_manager.estimate_tokens(text[:i]) > target)
+    assert prefix == text[:cut-1].rstrip()
+    assert plan.estimated_tokens == context_manager.estimate_messages_tokens(plan.messages)
+
+
+def test_same_depth_preserves_input_order_and_protocol():
+    body = [ChatMessage.user("甲"), ChatMessage.assistant("乙")]
+    stacked = [(0, ChatMessage.user("末")), (1, ChatMessage.system("其一")),
+               (99, ChatMessage.user("首")), (1, ChatMessage.user("其二"))]
+    messages, notes = context_manager.inject_depth_messages(body, stacked, mid_system_supported=False)
+    assert [m.content.splitlines()[-1] for m in messages] == ["首", "甲", "其一", "其二", "乙", "末"]
+    assert messages[2].role == "user" and len(notes) == 1
+    assert len(body) == 2
+
+
 def test_context_drops_earliest_messages_when_over_budget() -> None:
     messages = [ChatMessage.system("人设")]
     for i in range(40):
@@ -160,6 +182,7 @@ def test_context_within_budget_keeps_everything() -> None:
     assert plan.history_dropped == 0
     assert plan.was_trimmed is False
     assert len(plan.messages) == 3
+    assert plan.estimated_tokens == context_manager.estimate_messages_tokens(plan.messages)
 
 
 def test_context_injects_rolling_summary() -> None:
@@ -173,6 +196,7 @@ def test_context_injects_rolling_summary() -> None:
     assert len(summary_messages) == 1
     assert "旅店里聊了天气" in summary_messages[0].content
     assert plan.summary_used > 0
+    assert plan.estimated_tokens == context_manager.estimate_messages_tokens(plan.messages)
 
 
 def test_context_truncates_oversized_system_prompt() -> None:

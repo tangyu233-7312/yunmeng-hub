@@ -186,11 +186,19 @@ class NarrativeSession(Base, TimestampMixin):
         comment="翻译中间件设置 JSON（见 app/narrative/translate.py 的 DEFAULT_SETTINGS）",
     )
 
+    # 只在启用游戏模式时读取规则和进度，旧会话四列均可为空。
+    game_rev: Mapped[str | None] = mapped_column(String(32), nullable=True, comment="游戏进度版本")
+    game_rules_json: Mapped[str | None] = mapped_column(
+        LongText, nullable=True, deferred=True, comment="开局冻结的游戏规则和资源"
+    )
+    game_json: Mapped[str | None] = mapped_column(
+        LongText, nullable=True, deferred=True, comment="当前游戏进度"
+    )
+    game_slots_json: Mapped[str | None] = mapped_column(
+        LongText, nullable=True, deferred=True, comment="游戏手动与自动存档"
+    )
     # ---------------- 结构化状态（字段由角色卡 / 世界书定义）----------------
-    # ★ 为什么状态要落库、而不是只让模型写在小作文里：
-    #   模型下一轮很可能忘了或写飘（HP 从 42 变 88、背包里的钥匙突然没了），
-    #   落库 + 每轮回注 + 解析时校验，才能让状态在长对话里保持自洽。
-    #   解析与校验见 app/narrative/state.py。
+    # 模型回写的状态和服务端结算的游戏进度相互独立。解析见 app/narrative/state.py。
     state_json: Mapped[str | None] = mapped_column(
         LongText,
         nullable=True,

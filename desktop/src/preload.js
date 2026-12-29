@@ -32,6 +32,12 @@ function pick(source) {
 }
 
 contextBridge.exposeInMainWorld('yunmeng', {
+  // 菜单只通知当前页面打开查找框，不向网页暴露 IPC 事件及参数。
+  onFind: (callback) => {
+    const listener = () => callback();
+    ipcRenderer.on('app:find', listener);
+    return () => ipcRenderer.removeListener('app:find', listener);
+  },
   /** 取一次当前状态（加载页可能比主进程的广播晚到，需要主动拉一次）。 */
   getState: () => ipcRenderer.invoke('app:state').then(pick),
   getPaths: () => ipcRenderer.invoke('app:paths'),

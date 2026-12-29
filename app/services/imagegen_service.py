@@ -96,7 +96,7 @@ def load_images(message: Message | None) -> list[dict[str, Any]]:
 
 
 def _load_plugin(db: Session, user_id: int) -> tuple[Any, dict[str, Any]] | None:
-    found = rules.find_spec(plugin_service.load_enabled(db, user_id))
+    found = rules.find_spec(plugin_service.load_enabled(db, user_id, kinds=("imagegen",)))
     return found
 
 

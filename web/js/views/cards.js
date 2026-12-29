@@ -1,4 +1,5 @@
 import { icon, tone, portrait } from 'hne/folio';
+import { searchOptions } from 'hne/workspace';
 /* ============================================================
    角色卡视图（我的卡库 / 公共卡库）
 
@@ -70,6 +71,12 @@ export async function renderCards(root, opts = {}) {
   activeSignal = freshViewSignal('cards', opts.signal);
   boundSignal = null; // 新批次 → 允许重新绑一次
   await renderCardList(root, { ...opts, signal: activeSignal.signal });
+  if (opts.itemId && !opts.signal?.aborted) {
+    try {
+      const card = await api.get(`/character-cards/${opts.itemId}`, null, { signal: opts.signal });
+      if (!opts.signal?.aborted) openCardDetail(root, card);
+    } catch (err) { if (!opts.signal?.aborted) toastErr(err.toDisplay?.() || err.message); }
+  }
 }
 
 /**
@@ -131,6 +138,7 @@ async function renderCardListInner(root, opts = {}) {
         scope: st.scope,
         q: st.q,
         tag: st.tag,
+        games_only: st.gamesOnly || undefined,
         sort: st.sort,
         limit: st.limit,
         offset: (st.page - 1) * st.limit,
@@ -150,52 +158,33 @@ async function renderCardListInner(root, opts = {}) {
 
   const cardsHTML = page.items
     .map((c) => {
-      const avatar = `<div class="cc-avatar">${portrait(c, esc)}</div>`;
-
-      const tags = (c.tags || []).map((t) => `<span class="tag">${esc(t)}</span>`).join('');
-
-      const badges = [
-        c.is_public ? '<span class="badge info">公开</span>' : '<span class="badge neutral">私有</span>',
-        c.is_owner ? '<span class="badge ok">我的</span>' : '<span class="badge warn">他人的</span>',
-        c.session_count ? `<span class="badge neutral">${c.session_count} 个会话</span>` : '',
-        c.world_book_name ? `<span class="badge neutral">${icon('books', 13)} ${esc(c.world_book_name)}</span>` : '',
-      ]
-        .filter(Boolean)
-        .join(' ');
-
-      // 修改公开卡之前需要复制到自己的卡库。
-      const ownerActions = c.is_owner
-        ? `<button class="btn sm sec" data-act="edit">编辑</button>
-           <button class="btn sm sec" data-act="dup">复制</button>
-           <button class="btn sm sec" data-act="del" style="color:var(--danger)">删除</button>`
-        : `<button class="btn sm sec" data-act="dup">复制到我名下</button>`;
-
-      return `
-      <div class="cc" data-id="${c.id}" data-tone="${tone(c.name)}">
-        ${constellation(tone(c.name))}
-        <div class="cc-top">
-          ${avatar}
-          <div class="cc-headline">
-            <div class="cc-name" title="${esc(c.name)} · 更新于 ${esc(fmtDate(c.updated_at))}">${esc(c.name)}</div>
-            <div class="cc-desc">${esc(c.description || '')}</div>
-          </div>
+      const name=esc(c.name);
+      const summary = c.description || (c.greeting_preview || '').replace(/<[^>]*>?/g,'').trim();
+      const edition=[c.is_public?'公开':'私有',c.game_enabled?'游戏卡':'角色卡',...((c.tags||[]).slice(0,3))].map(esc).join('　·　');
+      const cover = c.avatar_url ? portrait(c,esc) : `<span>${esc(Array.from(c.name.trim())[0] || '云')}</span>`;
+      return `<article data-id="${c.id}" class="shelf-item" data-tone="${tone(c.name)}">
+        <div class="shelf-cover" aria-hidden="true">${cover}</div>
+        <div class="shelf-copy">
+          <button type="button" data-act="view" class="shelf-name" title="${name}">${name}</button>
+          <div class="shelf-meta">${edition}</div>
+          ${summary ? `<p>${esc(summary)}</p>` : ''}
         </div>
-        <div class="cc-body">
-          <div class="mb8">${badges}</div>
-          <div>${tags}</div>
-          ${
-            c.greeting_preview
-              ? `<div class="cc-greeting">“${esc(c.greeting_preview)}”</div>`
-              : '<div class="cc-greeting faint">没有开场白，由你先发言。</div>'
-          }
+        <div class="shelf-tail">
+          <span>${c.session_count ? c.session_count+' 个会话' : '尚未开聊'}</span>
+          <small>${esc(fmtDate(c.updated_at))}</small>
+          ${c.world_book_name?`<small>${icon('books',13)} ${esc(c.world_book_name)}</small>`:''}
         </div>
-        <div class="cc-foot">
-          <button class="btn sm" data-start-card="${c.id}" aria-label="和${esc(c.name)}开聊">开聊</button>
-          <button class="btn sm sec" data-act="view">详情</button>
-          <button class="btn sm sec" data-act="export">导出</button>
-          ${ownerActions}
+        <div class="shelf-actions">
+          <button class="shelf-start" data-start-card="${c.id}" aria-label="和${name}开聊">${c.game_enabled?'开局':'开聊'} ${icon('arrow',16)}</button>
+          ${c.is_owner?'<button data-act="edit">编辑</button>':'<button data-act="dup">复制</button>'}
+          <details name="shelf-options">
+            <summary aria-label="${name}的更多操作">${icon('more',18)}</summary>
+            <div><button data-act="view">查看详情</button><button data-act="export">导出 JSON</button>
+            ${c.is_owner?'<button data-act="dup">复制角色卡</button><button data-act="del">删除…</button>':''}
+            </div>
+          </details>
         </div>
-      </div>`;
+      </article>`;
     })
     .join('');
 
@@ -209,8 +198,8 @@ async function renderCardListInner(root, opts = {}) {
 
     ${
       page.items.length
-        ? `<div class="grid cards" data-view="cards">${cardsHTML}</div>`
-        : st.q || st.tag
+        ? `<div class="library-ledger" data-view="cards">${cardsHTML}</div>`
+        : st.q || st.tag || st.gamesOnly
           ? emptyState(icon('search',32), '没有匹配的角色卡', '换个关键词，或重置筛选条件。')
           : isLibrary
             ? emptyState(icon('cards',34), '还没有公开的角色卡', '将自己的角色卡设为公开，就能在这里看到它。')
@@ -237,7 +226,7 @@ async function renderCardListInner(root, opts = {}) {
           ${
             isLibrary
               ? '可直接与公开角色开聊。要修改设定，请先复制到自己的卡库。'
-              : '管理角色设定与开场白，支持导入 SillyTavern 的 PNG 和 JSON 角色卡。'
+              : '从一段对话开始，或选择游戏卡进入冒险。'
           }
         </div>
       </div>
@@ -245,7 +234,8 @@ async function renderCardListInner(root, opts = {}) {
         ${
           isLibrary
             ? ''
-            : `<button class="btn sec" id="btn-import-json">导入 JSON</button>
+            : `<button class="btn sec" id="btn-game-example">游戏示例</button>
+               <button class="btn sec" id="btn-import-json">导入 JSON</button>
                <button class="btn sec" id="btn-import-png">导入 PNG</button>
                <button class="btn" id="btn-new">+ 新建角色卡</button>`
         }
@@ -261,6 +251,7 @@ async function renderCardListInner(root, opts = {}) {
       <div class="grow">
         <input type="text" id="f-q" placeholder="搜索名字或简介…" value="${esc(st.q)}" />
       </div>
+      <label class="shelf-kind"><input type="checkbox" id="f-game" ${st.gamesOnly?'checked':''}>游戏卡</label>
       <input type="text" id="f-tag" placeholder="按标签筛选" value="${esc(st.tag)}" style="width:130px" />
       <select id="f-sort">
         <option value="recent" ${st.sort === 'recent' ? 'selected' : ''}>最近更新</option>
@@ -298,13 +289,31 @@ function bindToolbar(root, signal) {
     currentState = { ...currentState, sort: e.target.value, page: 1 };
     renderCardList(root, { signal: activeSignal?.signal });
   });
+  $('#f-game',root).addEventListener('change',(event)=>{
+    currentState={...currentState,gamesOnly:event.target.checked,page:1};
+    renderCardList(root,{signal,filter:true});
+  });
   $('#btn-reset', root).addEventListener('click', () => {
-    currentState = { ...currentState, q: '', tag: '', sort: 'recent', page: 1 };
+    currentState = { ...currentState, q: '', tag: '', sort: 'recent', gamesOnly:false, page: 1 };
     renderCardList(root, { signal: activeSignal?.signal });
   });
   $('#btn-new', root)?.addEventListener('click', () => openCardForm(root, null));
   $('#btn-import-png', root)?.addEventListener('click', () => openPngImport(root));
   $('#btn-import-json', root)?.addEventListener('click', () => openJsonImport(root));
+  $('#btn-game-example', root)?.addEventListener('click', async (event) => {
+    const restore = buttonLoading(event.currentTarget, '读取中');
+    try {
+      const version = encodeURIComponent(document.body.dataset.webVersion || '');
+      const response = await fetch('/console/examples/game-travel.json?v=' + version, { signal });
+      if (!response.ok) throw new Error('没有找到本地游戏示例');
+      const example = await response.json();
+      if (!signal.aborted) openJsonImport(root, JSON.stringify(example, null, 2));
+    } catch (err) {
+      if (!signal.aborted) toastErr(err.message);
+    } finally {
+      restore();
+    }
+  });
 }
 
 function bindPagination(root) {
@@ -321,6 +330,16 @@ function bindPagination(root) {
 
 /** 卡片上的操作按钮：委托在常驻 #view 上，每批只绑一次 */
 function bindCardActions(root, signal) {
+  document.addEventListener('click',e=>{
+    const panel=root.querySelector('.shelf-actions details[open]');
+    if(panel && !panel.contains(e.target)) panel.open=false;
+  },{signal});
+  root.addEventListener('keydown',e=>{
+    if(e.key==='Escape'){
+      const panel=root.querySelector('.shelf-actions details[open]');
+      if(panel){panel.open=false;panel.querySelector('summary').focus();}
+    }
+  },{signal});
   // ★ 必须带 { signal }：这个委托监听器挂在常驻的 #view 上，
   //   不随 innerHTML 替换而消失。否则离开本页后它仍然存活，
   //   会在别的页面（例如世界书）上被触发，拿着错误的 id 去请求角色卡接口。
@@ -329,15 +348,15 @@ function bindCardActions(root, signal) {
     async (e) => {
       const btn = e.target.closest('button[data-act]');
       if (!btn) return;
-      // ★ 归属校验（纵深防御）：角色卡 / 插件 / 预设 / 世界书的卡片都是 `.cc`，
-      //   只认 class 分不出属于哪一页；列表容器各带 data-view，认不出来就不管。
-      //   没有这一条时，别的页面残留的监听器会打进这里（见 presets.js 的事故注释）。
+      // 事件委托只处理卡库里的操作，不能影响插件与预设。
       if (!btn.closest('[data-view="cards"]')) return;
-      const cardEl = btn.closest('.cc');
+      const cardEl = btn.closest('.shelf-item');
       if (!cardEl) return; // 不属于角色卡列表的按钮
+      const openMenu=cardEl.querySelector('details[open]');
+      if (openMenu) openMenu.open=false;
       const id = Number(cardEl.dataset.id);
       // 判断"这一批还活着吗"要认**当前**批次：列表刷新后旧信号会被 abort
-      const isStale = () => activeSignal?.signal.aborted ?? true;
+      const isStale = () => signal.aborted || activeSignal?.signal !== signal;
       const restore = buttonLoading(btn);
 
       try {
@@ -641,16 +660,19 @@ async function openCardForm(root, existing) {
 
   // 世界书下拉：需要先拿到列表
   let books = [];
+  let booksReady = false;
+  const signal = activeSignal?.signal;
   try {
-    const page = await api.get('/world-books', { limit: 100 });
-    books = page.items;
+    books = await api.get('/workspace/options/books', { selected: existing?.world_book?.id }, { signal });
+    booksReady = !existing?.world_book?.id || books.some(b => b.id === existing.world_book.id);
   } catch {
-    /* 拿不到就不显示下拉，不阻塞建卡 */
+    // 读取失败时继续编辑其它内容，保存不会清空原来的关联。
   }
+  if (signal?.aborted) return;
 
   const bookOptions = [
     { value: '', label: '（不关联世界书）' },
-    ...books.map((b) => ({ value: String(b.id), label: `${b.display_name}（${b.entry_count} 条）` })),
+    ...books.map((b) => ({ value: String(b.id), label: b.name })),
   ];
 
   const tagsValue = (existing?.tags || []).join(', ');
@@ -704,7 +726,7 @@ async function openCardForm(root, existing) {
             placeholder: '奇幻, 侦探',
             hint: '用英文逗号分隔；会自动去空白、去重，最多 20 个',
           })}
-          ${selectField('关联世界书', 'world_book_id', bookOptions, existing?.world_book?.id ?? '', '一本世界书可以被多张角色卡共用')}
+          ${booksReady ? selectField('关联世界书', 'world_book_id', bookOptions, existing?.world_book?.id ?? '', '一本世界书可以被多张角色卡共用') : '<p class="hint">世界书暂不可用，保存时保留原关联。</p>'}
           ${checkboxField('公开到卡库（其他用户可查看并复制）', 'is_public', existing?.is_public ?? false)}
         </div>
 
@@ -762,6 +784,15 @@ async function openCardForm(root, existing) {
         })}
       </div>
 
+      <div class="form-section">
+        <h3>游戏模式</h3>
+        ${textareaField('开局规则（JSON，留空关闭）', 'game_rules', hneExt.game ? JSON.stringify(hneExt.game, null, 2) : '', {
+          rows: 6, hint: '新会话采用这里的规则。旧局保留开局版本。可直接导入带游戏规则的角色卡。',
+        })}
+        <button class="btn sec sm" type="button" id="game-starter">填入最小示例</button>
+        <button class="btn sm" type="button" id="game-check">试算开局</button>
+        <div class="draft-game" role="status" hidden></div>
+      </div>
       <div class="form-section">
         <h3>🎭 VN 立绘（背景 + 表情立绘，可选）</h3>
         <div class="hint mb8">
@@ -831,7 +862,54 @@ async function openCardForm(root, existing) {
   });
 
   const readAltGreetings = bindAltGreetings(m.root, existing?.alternate_greetings || []);
+  searchOptions(m, 'books', books);
   const readVnSprites = bindVnSprites(m.root);
+  const ruleBox=$('[name="game_rules"]',m.root);
+  const trial=$('.draft-game',m.root);
+  let trialSteps=[], trialRevision=0;
+  ruleBox.addEventListener('input',()=>{trialRevision++;trialSteps=[];trial.hidden=true;});
+  async function runTrial(steps) {
+    const revision=++trialRevision;
+    trial.hidden=false;
+    trial.textContent='正在检查规则…';
+    try {
+      if(!ruleBox.value.trim()) throw new Error('先填写游戏规则，或使用最小示例。');
+      const result=await api.post('/narrative/game/check',{game:JSON.parse(ruleBox.value),steps});
+      if(revision!==trialRevision||!trial.isConnected) return;
+      trialSteps=steps;
+      const check=result.check;
+      const stats=Object.entries(result.stats).map(([k,v])=>esc(k)+' '+v).join('　');
+      trial.innerHTML=`<strong>${esc(result.title||result.location||'开局')} · ${result.minutes} 分钟</strong>
+        <div>${stats}</div>
+        ${result.steps.map((x,i)=>`<div>${i+1}. ${esc(x.label)}　${esc(x.result)}</div>`).join('')}
+        ${check?`<div>${esc(check.stat)}　难度 ${check.dc}　成功率 ${check.chance}%</div>`:''}
+        ${result.warning?`<div>${esc(result.warning)}</div>`:''}
+        ${result.choices.length?`<select aria-label="选择试算操作"><option value="">选择下一步</option>
+          ${result.choices.map(x=>`<option value="${esc(x.id)}" ${x.disabled?'disabled':''}>${esc(x.group+' · '+x.label+(x.disabled?'（'+x.disabled+'）':''))}</option>`).join('')}</select>`:''}
+        <div class="hint">最多五步，遇到检定即停止。不建档、不调用模型。点击「试算开局」重新开始。</div>`;
+    } catch(err) {
+      if(revision===trialRevision)trial.textContent=err.message;
+    }
+  }
+  $('#game-check',m.root).onclick=()=>runTrial([]);
+  trial.addEventListener('change',event=>{
+    if(event.target.matches('select')&&event.target.value) runTrial([...trialSteps,event.target.value]);
+  });
+  $('#game-starter', m.root).onclick = () => {
+    const box = $('[name="game_rules"]', m.root);
+    if (box.value.trim()) return toastWarn('请先保留原规则，清空编辑框后再使用示例。');
+    trial.hidden=true;
+    trialRevision++;
+    box.value = JSON.stringify({
+      version: 1, opening: '暮色将至。码头上有一艘船等待你的信号。',
+      stats: { oil: { label: '灯油', start: 4, max: 4 }, skill: { label: '手艺', start: 3 } },
+      actions: {
+        signal: { label: '点亮信号灯', cost: { oil: 1 }, check: { stat: 'skill', dc: 12 },
+          minutes: 10, success: { text: '远处传来汽笛，一艘船驶进港湾。' }, failure: { text: '风吹灭了灯芯。' } },
+        refill: { label: '补充灯油', minutes: 30, success: { add: { oil: 4 } } },
+      },
+    }, null, 2);
+  };
 
   $('#btn-save', m.root).addEventListener('click', async (e) => {
     const restore = buttonLoading(e.target, '保存中');
@@ -855,12 +933,27 @@ async function openCardForm(root, existing) {
       //   （旧实现 join('\n') / split('\n')，把 1 条多行开场白变成 67 条 → 422）
       body.alternate_greetings = readAltGreetings();
       body.is_public = v.is_public;
-      body.world_book_id = v.world_book_id ? Number(v.world_book_id) : null;
+      if (booksReady) body.world_book_id = v.world_book_id ? Number(v.world_book_id) : null;
 
       // ★ 状态栏格式：写进 extensions.hne（V2 规范的自定义命名空间）。
       //   沿用卡里已有的其它 extensions 键（background / speaking_style 等），
       //   不能因为改一次状态栏就把它们抹掉。
       const ext = JSON.parse(JSON.stringify(existing?.extensions || {}));
+      if (v.game_rules.trim()) {
+        try {
+          ext.hne ??= {};
+          ext.hne.game = JSON.parse(v.game_rules);
+          if (!ext.hne.game || typeof ext.hne.game !== 'object' || Array.isArray(ext.hne.game)) {
+            throw new Error('请填写一个对象');
+          }
+        } catch (err) {
+          toastErr('游戏规则格式不正确，' + err.message);
+          return;
+        }
+      } else if (ext.hne) {
+        delete ext.hne.game;
+        if (!Object.keys(ext.hne).length) delete ext.hne;
+      }
       // ★ VN 立绘：写进 extensions.hne.vn（与 state_schema 同一个命名空间）。
       //   没启用且没配任何东西时**删掉这个键**，不要留一个空壳在卡里。
       const vnSprites = readVnSprites();
@@ -911,7 +1004,7 @@ async function openCardForm(root, existing) {
           Array.isArray(parsed) ||
           (parsed && typeof parsed === 'object' && Array.isArray(parsed.fields));
         if (looksLikeFields) {
-          delete hne.initial_state;
+          if (rawSchema !== stateSchemaValue.trim()) delete hne.initial_state;
           hne.state_schema = Array.isArray(parsed) ? parsed : parsed.fields;
         } else if (parsed && typeof parsed === 'object') {
           delete hne.state_schema;
@@ -1148,10 +1241,11 @@ function openPngImport(root) {
   }
 }
 
-function openJsonImport(root) {
+function openJsonImport(root, initial = '') {
   const m = modal({
-    title: '导入角色卡 JSON',
+    title: initial ? '游戏示例 · 雾谷驿站' : '导入角色卡 JSON',
     bodyHTML: `
+      ${initial ? '<div class="alert ok">导入后在卡库点「开聊」。可以先试试「买入草药，然后合成药膏」。本地行动不需要模型。</div>' : ''}
       <div class="alert info">
         支持 Character Card V2（<span class="mono">{spec, data}</span>）与 V1 扁平格式。
         <b>把 .json 文件拖进来（或点下面的方框选文件）</b>，也可以直接把 JSON 粘贴进来。
@@ -1165,7 +1259,7 @@ function openJsonImport(root) {
         <div class="mt8">把 <b>.json</b> 角色卡拖到这里，或点击选择电脑里的文件</div>
       </div>
 
-      ${textareaField('角色卡 JSON', 'card_json', '', {
+      ${textareaField('角色卡 JSON', 'card_json', initial, {
         rows: 12,
         placeholder: '{\n  "spec": "chara_card_v2",\n  "spec_version": "2.0",\n  "data": { "name": "爱丽丝", "first_mes": "你好，旅人。" }\n}',
       })}
@@ -1241,26 +1335,4 @@ function downloadJson(obj, filename) {
   a.click();
   a.remove();
   URL.revokeObjectURL(url);
-}
-
-
-// 卡库的小星图只用本地坐标。沿用头像的星色，换主题时一起变化。
-function constellation(shape) {
-  const points = {
-    luna: '8,64 45,31 78,38 116,16 144,38 118,58 78,38',
-    iris: '16,45 39,55 76,20 100,35 116,8 145,29',
-    dusk: '18,51 49,24 72,44 110,11 136,17 148,45',
-    nova: '18,27 55,55 82,23 113,46 141,11',
-    mist: '18,20 47,49 76,31 113,13 134,49 76,31',
-    dawn: '6,40 50,17 78,55 112,32 140,44 124,11 112,32',
-    orbit: '15,60 49,43 74,17 103,22 126,50 146,35 122,9 103,22',
-  }[shape];
-  const stars = points.split(' ').map((point, i) => {
-    const [x, y] = point.split(',');
-    return `<circle cx="${x}" cy="${y}" r="${i === 3 ? 2.7 : 1.6}"/>`;
-  });
-  return `<svg class="constellation" aria-hidden="true" viewBox="0 0 158 74" fill="currentColor">
-    <polyline points="${points}" stroke="currentColor" stroke-width=".7" opacity=".62" fill="none"/>
-    ${stars.join('')}
-  </svg>`;
 }

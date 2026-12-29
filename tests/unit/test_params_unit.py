@@ -213,7 +213,7 @@ def _reject_effort_transport(monkeypatch, calls: list[dict]) -> None:
         return httpx.Response(200, json=OK_BODY, request=request)
 
     monkeypatch.setattr(
-        "app.llm.openai_compatible.post_with_retry", fake_post_with_retry
+        "app.llm.http_provider.post_with_retry", fake_post_with_retry
     )
 
 

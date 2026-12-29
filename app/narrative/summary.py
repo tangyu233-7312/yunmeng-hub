@@ -490,12 +490,24 @@ def block_messages(
     messages: list[Any], start_round: int, end_round: int
 ) -> list[Any]:
     """取出第 `start_round`~`end_round` 轮之间的消息（含两端）。"""
-    index = round_index_map(messages)
-    return [
-        m
-        for m in messages
-        if start_round <= index.get(int(getattr(m, "id", 0) or 0), 0) <= end_round
-    ]
+    # 消息按顺序排列。只需要起止边界，跳过为整条历史构建消息 ID 字典。
+    current = 0
+    pending = False
+    first = 0 if start_round <= 1 else None
+    if end_round < max(1, start_round):
+        return []
+    for pos, message in enumerate(messages):
+        role = str(getattr(message, "role", "") or "").lower()
+        if role == "user" and not pending:
+            current += 1
+            if current > end_round:
+                return messages[first:pos] if first is not None else []
+            if current == start_round and first is None:
+                first = pos
+            pending = True
+        elif role == "assistant":
+            pending = False
+    return messages[first:] if first is not None else []
 
 
 def split_previous(summary: str | None) -> str:
@@ -506,17 +518,12 @@ def split_previous(summary: str | None) -> str:
     return _ROUND_HEADER_RE.sub("", text).strip()
 
 
-def within_covered(session: Any, message: Any) -> bool:
-    """这条消息是否已经被总结覆盖（覆盖到的就不该再进提示词）。"""
-    until = getattr(session, "summarized_until_message_id", None)
-    if not until:
-        return False
-    return int(getattr(message, "id", 0) or 0) <= int(until)
-
-
 def filter_uncovered(session: Any, messages: list[Any]) -> list[Any]:
     """只留还没被总结覆盖的消息（发给模型的上下文 = 总结 + 这部分原文）。"""
-    return [m for m in messages if not within_covered(session, m)]
+    until = int(getattr(session, "summarized_until_message_id", None) or 0)
+    if not until:
+        return messages.copy()
+    return [m for m in messages if int(getattr(m, "id", 0) or 0) > until]
 
 
 def build_summarize_messages(
@@ -786,7 +793,7 @@ def _merge_locked(
         # 手动：把"还没被覆盖的全部轮次"一次总结掉（至少一轮）
         to_round = total
     else:
-        if not should_merge(session, count_rounds(messages), settings=config):
+        if not should_merge(session, total, settings=config):
             return MergeOutcome(reason="还没攒够一整块对话")
         to_round = covered + int(config.get("rounds") or 8)
 
@@ -796,7 +803,6 @@ def _merge_locked(
         return MergeOutcome(reason=f"第 {covered + 1}~{to_round} 轮没有可用消息")
 
     mode = str(config.get("mode") or MODE_CHARACTER)
-    custom_prompt = resolve_prompt(db, session, config)
     used_model = False
     warning: str | None = None
     if mode == MODE_COPY:
@@ -805,6 +811,7 @@ def _merge_locked(
             session.rolling_summary, chunk, from_round=covered + 1, to_round=to_round
         )
     else:
+        custom_prompt = resolve_prompt(db, session, config)
         prompt = build_summarize_messages(
             session.rolling_summary,
             chunk,

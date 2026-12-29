@@ -114,7 +114,9 @@ Write-Host "      SHA256：$hash"
 if ($Verify) {
     Write-Host "[5/5] 验证：解压到临时目录并真起一次服务（端口 $VerifyPort）…"
     $tmp = Join-Path $env:TEMP ("hne-webbundle-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
-    New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+    New-Item -ItemType Directory -Path $tmp | Out-Null
+    $proc = $null
+    $saved = @(Get-ChildItem Env: | Where-Object Name -Like 'HNE_*')
     try {
         Expand-Archive -Path $zipPath -DestinationPath $tmp -Force
         $root = Join-Path $tmp $slug
@@ -122,7 +124,6 @@ if ($Verify) {
 
         # ★ 用临时数据目录，别去动真实的 %APPDATA%\云梦枢
         $dataDir = Join-Path $tmp 'verify-data'
-        $saved = @(Get-ChildItem Env: | Where-Object Name -Like 'HNE_*')
         foreach ($item in $saved) { Remove-Item -LiteralPath "Env:$($item.Name)" }
         $env:HNE_DB_BACKEND = 'sqlite'
         $env:HNE_DATA_DIR = $dataDir
@@ -151,7 +152,13 @@ if ($Verify) {
 
         $health = (Invoke-WebRequest "http://127.0.0.1:$VerifyPort/health" -UseBasicParsing).Content | ConvertFrom-Json
         $console = Invoke-WebRequest "http://127.0.0.1:$VerifyPort/console/" -UseBasicParsing
-        Write-Host "      /health  -> $($health.status)"
+        if ($health.version -ne $version -or $health.status -ne 'ok') {
+            throw "验证失败：健康状态或后端版本不匹配，预期 $version，实际 $($health.version) $($health.status)"
+        }
+        if (-not (Test-Path -LiteralPath (Join-Path $dataDir 'data\app.sqlite3'))) {
+            throw '验证失败：隔离目录未建库，可能连到了其他进程'
+        }
+        Write-Host "      /health  -> $($health.status) v$($health.version)"
         Write-Host "      /console -> HTTP $($console.StatusCode)，$([math]::Round($console.RawContentLength / 1KB, 1)) KB"
 
         $bad = @()
@@ -167,7 +174,11 @@ if ($Verify) {
         Remove-Item -LiteralPath 'Env:HNE_DATA_DIR','Env:HNE_DB_BACKEND' -ErrorAction SilentlyContinue
         foreach ($item in $saved) { Set-Item -LiteralPath "Env:$($item.Name)" -Value $item.Value }
         Start-Sleep -Milliseconds 300
-        if (Test-Path $tmp) { Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue }
+        if ((Test-Path -LiteralPath $tmp) -and
+            (Split-Path -Parent $tmp) -eq $env:TEMP.TrimEnd('\') -and
+            (Split-Path -Leaf $tmp) -match '^hne-webbundle-[0-9a-f]{8}$') {
+            Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+        }
     }
 } else {
     Write-Host '[5/5] 已跳过验证（要真解压实跑请加 -Verify）'

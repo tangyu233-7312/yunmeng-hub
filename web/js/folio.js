@@ -1,5 +1,6 @@
 // 统一线稿图标。路径和属性均来自本地常量，不拼入外部文本。
 const strokes = {
+  pin: 'm15 3 6 6-2 2-1-1-5 6 1 3-9-9 3 1 6-5-1-1zM3 21l6.5-6.5',
   chat: 'M4 4h16a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1h-9l-6 4v-4H4a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1ZM7 9h10M7 13h6',
   providers: 'M4 5h16v5H4zM4 14h16v5H4zM7 7.5h1m-1 9h1',
   cards: 'M7 3h13v16H7zM4 7H3v15h13v-1M11 9a2.5 2.5 0 1 1 5 0a2.5 2.5 0 1 1-5 0M9.5 16c0-4 8-4 8 0',
@@ -127,10 +128,12 @@ export function syncTheme(follow = false) {
 
 function applyReading(refresh) {
   const html = document.documentElement;
-  const { paper = 'plugin', type = 'sans', size = 16, spacing = 'regular' } = preferences;
+  const { paper = 'ink', type = 'sans', size = 16, spacing = 'regular' } = preferences;
   html.dataset.paper = paper;
   html.dataset.storyFont = type;
   html.dataset.leading = spacing;
+  html.dataset.preview = preferences.preview === 'hide' ? 'hide' : 'show';
+  html.dataset.density = preferences.density === 'compact' ? 'compact' : 'normal';
   html.style.setProperty('--story-size', Math.min(23, Math.max(14, Number(size) || 16)) + 'px');
   if (refresh) syncTheme();
 }
@@ -146,13 +149,15 @@ export function readingDialog(modal, bindThemes) {
     title: '外观与阅读',
     width: 'narrow',
     bodyHTML: `<div class="read-preview">窗外的云缓缓退去。<br>「下一站，是你昨晚的梦。」</div>
-      ${choices('paper', '界面配色', { plugin: '跟随插件', dream: '星轨', light: '晨雾', night: '夜读' }, 'plugin')}
+      ${choices('paper', '界面配色', { ink: '暮墨', light: '晨雾', night: '夜读', dream: '星轨', plugin: '跟随插件' }, 'ink')}
       <div class="theme-picker"></div>
       ${choices('type', '对话字体', { sans: '黑体', serif: '宋体' }, 'sans')}
       <div class="read-size"><label for="font-size">字号</label>
         <input type="range" id="font-size" name="size" min="14" max="23" step="1" value="${parseInt(getComputedStyle(document.documentElement).getPropertyValue('--story-size')) || 16}">
         <output></output></div>
-      ${choices('spacing', '行间距', { tight: '紧凑', regular: '适中', wide: '宽松' }, 'regular')}`,
+      ${choices('spacing', '行间距', { tight: '紧凑', regular: '适中', wide: '宽松' }, 'regular')}
+      ${choices('preview', '首页及侧栏消息预览', { show: '显示', hide: '隐藏' }, 'show')}
+      ${choices('density', '列表间距', { normal: '舒适', compact: '紧凑' }, 'normal')}`,
     footHTML: '<span class="muted small">已在这台设备上自动保存</span><span class="spacer"></span><button class="btn" data-close>完成</button>',
   });
   bindThemes(m.body.querySelector('.theme-picker'), m.signal);
@@ -162,7 +167,7 @@ export function readingDialog(modal, bindThemes) {
   };
   document.addEventListener('hne-theme-change', update, { signal: m.signal });
   m.body.addEventListener('input', ({ target }) => {
-    if (!['paper', 'type', 'size', 'spacing'].includes(target.name)) return;
+    if (!['paper', 'type', 'size', 'spacing', 'preview', 'density'].includes(target.name)) return;
     preferences[target.name] = target.value;
     if (!saveReading(target.name === 'paper')) m.foot.querySelector('.muted').textContent = '仅在本次使用时生效';
     update();

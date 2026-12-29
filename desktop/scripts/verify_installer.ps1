@@ -3,34 +3,29 @@
   验收"装出来的那一份"：装 → 首启向导 → 控制台 → 卸载后用户数据还在。
 
 .DESCRIPTION
-  开发态跑得好，**完全不能**说明安装包是好的 —— 这两件事的差别正是阶段 3 的全部内容：
-  Node 代码被塞进 asar、后端从 `desktop/dist/backend` 搬到 `resources/backend`、
-  userData 从仓库旁边变成 `%APPDATA%\云梦枢`、`.env` 从仓库根消失。
-  任何一条对不上，症状都是"开发时好好的，装完打不开"。
-
-  所以这个脚本**只验收装出来的那份**，一步一步做，每步都要看到证据：
+  验收真实安装目录下的应用、后端与配置隔离。在未安装云梦枢的 Windows 环境中执行。
 
     1. 前置检查（安装包在不在、后端没在跑、端口没被占）
     2. 静默装到**临时目录**（绝不动你机器上真实的 %APPDATA%）
     3. 核对安装目录：有 resources\backend\backend.exe、**没有 .env**、asar 里只有壳的代码
     4. 用**全新空配置**启动，看它是不是进了"首次设置"页（不是控制台、不是报错页）
-    5. 用 CDP 填表（账号从 --EnvFile 读，**不写进命令行**）→ 保存 → 必须进控制台
+    5. 用 CDP 操作向导并核对版本。默认 SQLite 还会注册临时账号、开局及读档。
     6. 核对配置落在临时 profile、后端自检通过
     7. 关闭 → 静默卸载 → 核对**用户数据仍在**（红线：卸载不删数据）
 
 .NOTES
-  ★ 全程用临时目录（`%TEMP%\yunmeng-installer-*`），跑完告诉你它们在哪；
-    加 -Keep 可以留着手工翻。真实 `%APPDATA%\云梦枢` 与仓库 `.env` 一律不碰。
+  使用新的验收目录，默认保留。不会读取仓库的 .env。仅在没有安装云梦枢的电脑上运行。
 
 .EXAMPLE
-  powershell -NoProfile -ExecutionPolicy Bypass -File desktop\scripts\verify_installer.ps1 -EnvFile .env
+  powershell -NoProfile -ExecutionPolicy Bypass -File desktop\scripts\verify_installer.ps1
 #>
 [CmdletBinding()]
 param(
   # 待验收的安装包；不传就用仓库 release\ 里最新的那个
   [string]$Installer,
-  # 填表用的配置（默认仓库根 .env）—— 只在脚本内部读取，不会出现在命令行
+  # 只在显式指定时读取独立 MySQL 测试配置。默认测试 SQLite。
   [string]$EnvFile,
+  [string]$Python,
   # 临时 profile / 安装目录的父目录
   [string]$WorkRoot,
   # 保留临时目录（默认保留，方便你自己看；加 -Clean 才删）
@@ -51,21 +46,24 @@ $DesktopDir = Split-Path -Parent $ScriptDir
 $RepoRoot = Split-Path -Parent $DesktopDir
 $ReleaseDir = Join-Path $RepoRoot 'release'
 
-if (-not $EnvFile) { $EnvFile = Join-Path $RepoRoot '.env' }
+if (-not $Python) { $Python = Join-Path $RepoRoot '.venv\Scripts\python.exe' }
+if (-not (Test-Path -LiteralPath $Python -PathType Leaf)) { throw '找不到验收用 Python，请传 -Python 指定开发虚拟环境的解释器' }
+# 安装器会注册应用并生成快捷方式。拒绝覆盖当前电脑正在使用的安装。
+function Get-YunMengInstall {
+  Get-ChildItem -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall','HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall' -ErrorAction SilentlyContinue |
+    Get-ItemProperty | Where-Object { $_.PSObject.Properties['DisplayName'] -and $_.DisplayName -match '^云梦枢(?:\s|$)' }
+}
+$existing = Get-YunMengInstall
+if ($existing) { throw '已有云梦枢安装，请在没有安装记录的独立 Windows 环境中运行安装及卸载验收' }
 
-# ★★ 临时目录不能用 `$env:TEMP`。
-#
-#   在**受限会话**（沙箱/服务账号）里，TEMP 可能被重定向到一个策略目录，
-#   NSIS 在那里自解压会直接失败：退出码 2、一个文件都不写、也不给任何提示。
-#   实测：同一个安装包，装到 `%TEMP%\dsh-…\` 下 exit=2，装到
-#   `%LOCALAPPDATA%\Temp\` 下 exit=0 —— 差别只有路径。
-#   用户的真实机器上 TEMP 就是 %LOCALAPPDATA%\Temp，所以这里也用它，
-#   让验收环境尽量贴近真实环境。
+# NSIS 自解压需要可写的本地临时目录。某些测试环境会重定向 TEMP。
 if (-not $WorkRoot) {
   $tempBase = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Temp'
   if (-not (Test-Path $tempBase)) { $tempBase = [IO.Path]::GetTempPath() }
   $WorkRoot = Join-Path $tempBase ('yunmeng-installer-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
 }
+$WorkRoot = [IO.Path]::GetFullPath($WorkRoot)
+if (Test-Path -LiteralPath $WorkRoot) { throw '验收需要全新的工作目录，已存在的目录不会被清空' }
 $ProfileDir = Join-Path $WorkRoot 'profile'
 $InstallDir = Join-Path $WorkRoot 'app'
 
@@ -117,7 +115,7 @@ $running = Get-Process -Name 'backend' -ErrorAction SilentlyContinue
 if ($running) { throw "有 backend.exe 正在运行（PID $(($running.Id) -join ','))，先关掉再验收" }
 Info '没有正在运行的 backend.exe'
 
-if (Test-Path $ProfileDir) { Remove-Item -LiteralPath $ProfileDir -Recurse -Force }
+New-Item -ItemType Directory -Path $WorkRoot | Out-Null
 New-Item -ItemType Directory -Path $ProfileDir -Force | Out-Null
 New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
 Info "临时工作目录：$WorkRoot"
@@ -140,15 +138,7 @@ if ($SeedUserConfig) {
 # ---------------------------------------------------------------- 2
 Step '2/7 静默装到临时目录'
 
-# ★ /D= 必须是命令行**最后一项**，且路径不加引号（NSIS 的老规矩）。
-$installLog = Join-Path $WorkRoot 'install.log'
-
-# ★★ 把安装包先复制到**装它的那个目录旁边**再执行。
-#
-#   为什么：直接从仓库的 `release\` 里跑，本机实测会「退出码 0 但一个文件都没装」，
-#   而且没有任何报错。同一个字节放到别处跑就是好的 —— 说明问题出在
-#   **从那个位置启动**这件事本身（真实用户在普通桌面会话里双击不受影响）。
-#   复制一份再跑，既绕开了它，也让"装的是不是同一个包"可以被哈希证明。
+# 在工作目录使用安装包副本，校验内容一致，避免受仓库所在路径的执行策略影响。
 $installerHash = (Get-FileHash -LiteralPath $Installer -Algorithm SHA256).Hash
 $runnerPath = Join-Path $WorkRoot 'setup-under-test.exe'
 Copy-Item -LiteralPath $Installer -Destination $runnerPath -Force
@@ -157,14 +147,7 @@ if ($installerHash -ne $copiedHash) {
   throw '安装包复制后哈希不一致（磁盘/杀软改动了文件），拒绝继续'
 }
 
-# ★★ 用 [Diagnostics.Process] 直接起进程，**不用** Start-Process -Wait。
-#
-#   为什么：`Start-Process -Wait` 走的是 ShellExecute 的"等整棵进程树"路径，
-#   而 NSIS 安装器会把控制权交给临时解出来的 `Un_A.exe` 子进程再退出。
-#   父进程一退出，-Wait 就报
-#     "由于出现以下错误，无法运行此命令: 操作已被用户取消。"
-#   （静默安装其实已经成功，只是等待那一步失败。）
-#   直接 WaitForExit 只看安装器自己的退出码，这才是"安装成功与否"的判据。
+# NSIS 会启动子进程。等待父进程并核对实际落盘结果，避免只凭退出码判定成功。
 $psi = New-Object System.Diagnostics.ProcessStartInfo
 $psi.FileName = $runnerPath
 # NSIS：/S 是静默，/D=… 必须是参数**最后一项**且不加引号
@@ -235,30 +218,30 @@ if (Test-Path $asar) {
 # ---------------------------------------------------------------- 4 & 5
 Step '4/7 用全新空配置启动（应该进"首次设置"页）'
 
-$debugPort = Get-Random -Minimum 45000 -Maximum 48999
+$listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+$listener.Start()
+$debugPort = $listener.LocalEndpoint.Port
+$listener.Stop()
+Get-ChildItem Env: | Where-Object Name -Like 'HNE_*' | ForEach-Object { Remove-Item -LiteralPath "Env:$($_.Name)" }
 $env:HNE_DESKTOP_PROFILE = $ProfileDir
 $env:HNE_DESKTOP_DEBUG = '1'
-$env:HNE_DESKTOP_STRICT_CONFIG = '1'   # 让"仓库根兜底"一定被关掉（打包态本来就该关）
+# 保留打包环境自身的配置隔离逻辑，避免测试强制关闭仓库回退而掩盖问题。
 
 $stdout = Join-Path $WorkRoot 'app-stdout.log'
 $stderr = Join-Path $WorkRoot 'app-stderr.log'
 $appProc = Start-Process -FilePath $appExe.FullName `
   -ArgumentList @("--remote-debugging-port=$debugPort") `
-  -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+  -PassThru -WindowStyle Hidden -RedirectStandardOutput $stdout -RedirectStandardError $stderr
 Info "应用已启动（PID $($appProc.Id)，调试端口 $debugPort）"
 
 $desktopLog = Join-Path $ProfileDir 'logs\desktop.log'
-# ★★ 这里踩过一个坑（第一次跑验收时 5 项全红，其实应用完全正常）：
-#   日志是 UTF-8 写的，而 **Windows PowerShell 5.1 的 `Get-Content` 默认按 ANSI 解** ——
-#   中文全变成乱码，于是"进入首次设置""允许仓库根兜底=False"一条都匹配不上。
-#   两条修法都用上了：① 一律 `-Encoding UTF8`；② 判据优先用应用打印的
-#   **纯 ASCII** 状态行 `[state] ... packaged=true ... repoFallback=false ... step=setup`，
-#   免得验收脚本再去赌编码。
-$deadline = (Get-Date).AddSeconds(90)
+# Windows PowerShell 5.1 读取含中文的应用日志时需显式指定 UTF-8。
+$step = if ($SeedUserConfig) { 'console' } else { 'setup' }
+$deadline = (Get-Date).AddSeconds(180)
 $logText = ''
-while ((Get-Date) -lt $deadline) {
+while ((Get-Date) -lt $deadline -and -not $appProc.HasExited) {
   if (Test-Path $desktopLog) { $logText = Get-Content -LiteralPath $desktopLog -Raw -Encoding UTF8 }
-  if ($logText -match '\[state\].*\bstep=setup\b') { break }
+  if ($logText -match "\[state\][^\r\n]*\bstep=$step\b") { break }
   Start-Sleep -Milliseconds 400
 }
 
@@ -274,96 +257,28 @@ if ($logText -match '\[state\][^\r\n]*repoFallback=false') {
   Bad '打包态下仍然允许读仓库根 .env —— 会拿别人的凭据连库'
 }
 
-if ($logText -match '\[state\][^\r\n]*\bstep=setup\b') {
-  Ok '空配置下停在"首次设置"这一步（step=setup，没有跳过向导去连数据库）'
-} elseif ($SeedUserConfig -and $logText -match '\[state\][^\r\n]*\bstep=console\b') {
-  Ok '已有配置 → 跳过向导直接进控制台（预置配置模式，符合预期）'
+if ($logText -match "\[state\][^\r\n]*\bstep=$step\b") {
+  Ok "符合预期的首次启动步骤：$step"
 } else {
-  Bad "没有停在首次设置这一步。桌面日志：`n      $logText"
+  Bad "未进入预期的启动步骤 $step，请检查临时目录中的 desktop.log"
 }
 
-# ---------------------------------------------------------------- 4b（预置配置模式）
-#
-# ★★ 这一段专门验"老用户升级"那条最危险的路径：配置里**没有 HNE_DB_BACKEND**、
-#   只有 MySQL 连接信息。正确行为是**继续用 MySQL**；
-#   若退化成默认的 sqlite，用户就会看到一份空库。
-if ($SeedUserConfig) {
-  Step '4b/7 旧配置（无 HNE_DB_BACKEND）必须继续用 MySQL'
-
-  # 拿到后端端口：从控制台 URL 或日志里找
-  $consoleUrl = ''
-  $deadline = (Get-Date).AddSeconds(180)
-  while ((Get-Date) -lt $deadline) {
-    if (Test-Path $desktopLog) { $logText = Get-Content -LiteralPath $desktopLog -Raw -Encoding UTF8 }
-    # ★ 端口从日志里拿（`[info] 已启动后端 PID=… port=…`）——
-    #   比去猜"控制台 URL 会出现在日志里"稳得多：控制台 URL 只在**导航**时才出现，
-    #   而这个 mode 下窗口本来就已经在控制台上了，不会再导航一次（第一版就栽在这）。
-    if ($logText -match 'port=(\d+)\s+mode=') { $backendPort = [int]$Matches[1]; break }
-    Start-Sleep -Milliseconds 500
-  }
-
-  if ($backendPort -le 0) {
-    Bad "没能在 180 秒内从日志里拿到后端端口。日志尾部：`n      $(($logText -split "`r?`n" | Select-Object -Last 6) -join "`n      ")"
-  } else {
-    # 等一个稳定信号：控制台页面真的被加载过（后端日志里会有 /console/ 的 200）
-    $backendLog = Join-Path $ProfileDir 'logs\backend.log'
-    $loaded = $false
-    $deadline = (Get-Date).AddSeconds(120)
-    while ((Get-Date) -lt $deadline) {
-      if (Test-Path $backendLog) {
-        $bl = Get-Content -LiteralPath $backendLog -Raw -Encoding UTF8
-        if ($bl -match 'GET /console/ HTTP/1\.1" 200') { $loaded = $true; break }
-      }
-      Start-Sleep -Milliseconds 500
-    }
-    if ($loaded) { Ok "后端已就绪，控制台已被加载（端口 $backendPort）" }
-    else { Info '（没在 120 秒内看到 /console/ 请求，仍然直接问 /health）' }
-
-    try {
-      $health = Invoke-RestMethod -Uri "http://127.0.0.1:$backendPort/health" -TimeoutSec 20
-      $dbDetail = $health.components.database.detail
-      $which = [string]$dbDetail.backend
-      if ($which -eq 'mysql') {
-        Ok "★ 后端用的是 MySQL（server=$($dbDetail.server)）—— 旧配置没有被静默换库"
-      } else {
-        Bad "★ 后端用的是 $which —— 旧配置被静默换库了！用户会看到'用户名或密码错误'（§34.1 那个事故复发了）"
-      }
-      if ([string]$health.status -eq 'ok') { Ok '整体健康状态 ok' }
-      else { Bad "健康状态不是 ok：$($health.status)" }
-    } catch {
-      Bad "探活失败：$($_.Exception.Message)"
-    }
-  }
-}
-
-# ---------------------------------------------------------------- 5
-if ($SeedUserConfig) {
-  Step '5/7 跳过"填表保存"（这个模式验的是"已有配置直接启动"，不过向导）'
-  Info '（向导那条路由零配置模式与 MySQL 模式各自覆盖，见 verify_installer_cdp.py）'
-} else {
-Step '5/7 填表保存 → 必须进控制台'
-Info '（用 CDP 填真实表单；账号从 --EnvFile 读，不进命令行）'
-
-$python = Join-Path $RepoRoot '.venv\Scripts\python.exe'
-if (-not (Test-Path $python)) { throw "找不到 $python（CDP 验收需要它）" }
+Step '5/7 通过实际控制台核对版本、数据库与交互'
 $cdp = Join-Path $ScriptDir 'verify_installer_cdp.py'
-if (-not (Test-Path $cdp)) { throw "找不到 $cdp" }
-
-# ★ 两种模式对应的参数不同（零配置不传 --env-file，并带上 --userdata 好核对数据落点）
-$cdpArgs = @($cdp, '--port', $debugPort, '--log-dir', $WorkRoot)
-if ($ZeroConfig) {
-  $cdpArgs += @('--userdata', $ProfileDir)
+$expectedVersion = (Get-Content -LiteralPath (Join-Path $DesktopDir 'package.json') -Raw -Encoding UTF8 | ConvertFrom-Json).version
+$cdpArgs = @($cdp, '--port', $debugPort, '--expect-version', $expectedVersion)
+if ($SeedUserConfig) {
+  # 旧配置缺少 HNE_DB_BACKEND，必须继续使用 MySQL。
+  $cdpArgs += '--existing-mysql'
+} elseif ($ZeroConfig) {
+  $cdpArgs += @('--userdata', $ProfileDir, '--exercise')
 } else {
   $cdpArgs += @('--env-file', $EnvFile)
 }
-
-& $python @cdpArgs 2>&1 | ForEach-Object { Write-Host "      $_" }
+& $python @cdpArgs
 $cdpCode = $LASTEXITCODE
-if ($cdpCode -eq 0) {
-  if ($ZeroConfig) { Ok '零配置：不填任何字段，点「保存并开始」→ 后端自检通过 → 进入控制台' }
-  else { Ok '表单保存 → 后端自检通过 → 进入控制台' }
-} else { Bad "CDP 那一步失败（退出码 $cdpCode），细节见上面的输出" }
-}   # ← 结束 `if ($SeedUserConfig) { … } else { … }`（预置配置模式不过向导）
+if ($cdpCode -eq 0) { Ok '数据库类型、服务版本与控制台检查通过' }
+else { Bad "控制台验收失败（退出码 $cdpCode）" }
 
 # ---------------------------------------------------------------- 6
 Step '6/7 数据落在哪'
@@ -415,13 +330,16 @@ if (Test-Path $backendLog) {
 # ---------------------------------------------------------------- 7
 Step '7/7 关闭 → 卸载 → 用户数据必须还在'
 
-try { $null = $appProc.CloseMainWindow() } catch { }
-Start-Sleep -Seconds 2
-$still = Get-Process -Id $appProc.Id -ErrorAction SilentlyContinue
-if ($still) {
-  Info '窗口没关掉，直接结束进程树（模拟用户强退）'
-  try { & taskkill /PID $appProc.Id /T /F 2>&1 | Out-Null } catch { }
-  Start-Sleep -Seconds 2
+$appProc.Refresh()
+if (-not $appProc.HasExited) {
+  if ($cdpCode -ne 0) {
+    $null = $appProc.CloseMainWindow()
+  }
+  if (-not $appProc.WaitForExit(20000)) {
+    Bad '关闭窗口后进程未退出，清理本次验收的进程树'
+    & taskkill.exe /PID $appProc.Id /T /F | Out-Null
+    $null = $appProc.WaitForExit(10000)
+  }
 }
 $left = Get-Process -Name 'backend' -ErrorAction SilentlyContinue
 if ($left) { Bad "应用退出后还有 backend.exe 残留（PID $(($left.Id) -join ','))" }
@@ -435,9 +353,7 @@ if (-not (Test-Path $uninstaller)) {
 if (-not $uninstaller) {
   Bad '找不到卸载程序，跳过卸载验收'
 } else {
-  # ★ 卸载程序会把自己复制到临时目录再执行（和安装器同一种手法），
-  #   所以这里也用 [Diagnostics.Process] 直接等，而不是 Start-Process -Wait ——
-  #   后者会去等整棵进程树，父进程一交接就报"操作已被用户取消"。
+  # NSIS 先将自己复制到临时目录，实际清理由子进程完成。
   $upsi = New-Object System.Diagnostics.ProcessStartInfo
   $upsi.FileName = $uninstaller
   $upsi.Arguments = '/S'
@@ -449,8 +365,16 @@ if (-not $uninstaller) {
     throw '卸载超过 5 分钟仍未结束，已强制结束'
   }
   $unProc.WaitForExit()
-  Start-Sleep -Seconds 3
-  Ok "静默卸载完成（退出码 $($unProc.ExitCode)）"
+  $deadline = (Get-Date).AddSeconds(90)
+  do {
+    Start-Sleep -Milliseconds 500
+    $pending = (Test-Path -LiteralPath $appExe.FullName) -or (Test-Path -LiteralPath $uninstaller) -or (Get-YunMengInstall)
+  } while ($pending -and (Get-Date) -lt $deadline)
+  if ($unProc.ExitCode -ne 0 -or $pending) {
+    Bad "静默卸载未完成，退出码 $($unProc.ExitCode)"
+  } else {
+    Ok '静默卸载完成，应用和卸载登记已移除'
+  }
 
   # ★ 卸载**绝不能**删用户数据。零配置形态下"用户数据"就是那个 SQLite 文件
   #   （会话 / 角色卡 / 世界书全在里面），所以两种模式各查各的落点。

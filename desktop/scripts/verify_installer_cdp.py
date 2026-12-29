@@ -1,35 +1,7 @@
-"""通过 CDP 验收**装出来的**云梦枢：走首次设置 → 保存 → 必须进控制台。
+"""在真实安装版中检查设置、健康状态与控制台。
 
-为什么单独写这个脚本
---------------------
-"后端能不能起来"这件事，用日志就能看；但"用户点的那个按钮到底通不通"
-只有真的去点才算数。这个脚本连到 Electron 的调试端口，在**真实页面**里
-调用首次设置页自己的保存入口（就是「保存并开始」按钮调用的那个），
-然后核对它返回的结论与最终的页面 URL。
-
-★ 为什么要"点按钮"而不是只调 `yunmengSetup.save()`：
-  点按钮是"发射后不管"，脚本只能靠等；而 save() 返回的正是那句
-  「配置已保存并验证通过」/「起不来后端」的结论本身 —— 能拿到结论就能把
-  失败原因原样报出来。所以两者都要：**先点一下按钮**（证明用户真能走通），
-  再读它给出的结论。
-
-==================== ★ 两种模式（默认零配置）====================
-不加 `--env-file` = **零配置模式**（这才是默认形态）：
-    存储方式必须是「本机文件（SQLite）」、MySQL 字段必须隐藏，
-    **一个字段都不填**直接保存，然后核对：
-      · 进得了控制台；
-      · `<userData>\\data\\app.sqlite3` 真的被建出来了（数据落在 userData，不是安装目录）。
-
-加了 `--env-file` = **MySQL 模式**：把存储方式切成 MySQL、按该文件填连接信息。
-
-★ 账号口令从 `--env-file` 读，**不写进命令行**（命令行会被别的进程看到）。
-
-用法：
-    # 零配置（默认形态）
-    python desktop/scripts/verify_installer_cdp.py --port 47000 --userdata "%APPDATA%\\云梦枢"
-    # MySQL 可选形态
-    python desktop/scripts/verify_installer_cdp.py --port 47000 --env-file .env
-退出码 0 = 通过；非 0 = 失败（原因打印在 stdout）。
+由 verify_installer.ps1 提供隔离目录及本机调试端口。默认使用 SQLite。
+MySQL 测试仅从指定文件读取连接配置，旧配置路径直接检查启动后的控制台。
 """
 
 from __future__ import annotations
@@ -43,9 +15,7 @@ import urllib.request
 
 import websockets
 
-# ★ Windows 控制台默认是 GBK（cp936），打印一个 GBK 编不出来的字符（比如 "✓"）
-#   就会直接 UnicodeEncodeError 抛出去 —— 而这个脚本跑在验收中间，
-#   于是"断言已经通过"也会被记成"这一步失败"（实测踩到：按钮断言刚过就崩）。
+# Windows 管道可能默认使用 GBK。
 for _stream in (sys.stdout, sys.stderr):
     if hasattr(_stream, "reconfigure"):
         _stream.reconfigure(encoding="utf-8", errors="replace")
@@ -112,20 +82,91 @@ class Cdp:
         return result.get("result", {}).get("value")
 
 
+async def check_console(
+    cdp: Cdp, version: str, *, exercise: bool = False, expected_backend: str = "sqlite"
+) -> None:
+    """对安装版和解压版执行相同检查。仅在专用临时 SQLite 中创建测试账号。"""
+    async def wait_for(expression: str, label: str) -> None:
+        end = asyncio.get_running_loop().time() + 45
+        while asyncio.get_running_loop().time() < end:
+            try:
+                if await cdp.eval(expression):
+                    return
+            except RuntimeError:
+                # 登录成功时会重载页面，旧上下文会在导航时消失。
+                pass
+            await asyncio.sleep(0.2)
+        raise RuntimeError(f"验收未通过：{label}")
+
+    async def click(selector: str) -> None:
+        element = f"document.querySelector({json.dumps(selector)})"
+        await wait_for(f"Boolean({element} && !{element}.disabled)", selector)
+        await cdp.eval(f"{element}.click()")
+
+    await wait_for("location.hostname==='127.0.0.1' && location.pathname.startsWith('/console/')", "回环控制台")
+    await wait_for("!!document.querySelector('#form-login')", "登录表单")
+    health = await cdp.eval("fetch('/health').then(r => r.json())", True)
+    if health.get("status") != "ok" or health.get("version") != version:
+        raise RuntimeError("后端版本不符或组件状态异常")
+    backend = health["components"]["database"]["detail"]["backend"]
+    if backend != expected_backend:
+        raise RuntimeError(f"数据库类型不符，预期 {expected_backend}，实际 {backend}")
+    print(f"  实际服务 v{version}，{backend} 及组件正常，登录页可用")
+    if not exercise:
+        return
+    await click('[data-tab="register"]')
+    await cdp.eval("""(() => {
+        const form = document.querySelector('#form-register');
+        const name = 'trial' + crypto.randomUUID().slice(0, 8);
+        form.elements.username.value = name;
+        form.elements.email.value = name + '@example.com';
+        form.elements.password.value = 'A1' + crypto.randomUUID();
+        form.requestSubmit();
+    })()""")
+    await wait_for("!!document.querySelector('.story-home')", "临时账号自动登录")
+    await click('#nav [data-route="cards"]')
+    await click('#btn-game-example')
+    await wait_for("document.querySelector('[name=card_json]')?.value.includes('雾谷驿站')", "示例资源")
+    await click('#btn-json-import')
+    await click('[data-start-card][aria-label*=雾谷驿站]')
+    await click('#btn-create')
+    await wait_for("!!document.querySelector('.game-stage [data-free]')", "游戏舞台")
+    await cdp.eval("""(() => {
+        const el = document.querySelector('.game-stage [data-free]');
+        el.value='买入草药，然后合成药膏';
+        el.dispatchEvent(new Event('input', {bubbles:true}));
+    })()""")
+    await click('.game-stage [data-plan=local]')
+    await click('[data-sequence]')
+    await wait_for("document.querySelector('.gm-prose')?.textContent==='合成 药膏'", "组合行动")
+    await click('.game-stage [data-tab="存档"]')
+    await click('.game-stage [data-load=auto]')
+    await click('.game-stage [data-confirm]')
+    await wait_for("document.querySelector('.gm-feedback')?.textContent==='已载入游戏进度'", "自动存档恢复")
+    print("  临时注册、自动登录、示例导入、开局、买药合成、读档均通过")
+
+
 async def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--env-file", default="", help="MySQL 模式的 .env；不传 = 零配置（SQLite）模式")
     parser.add_argument("--userdata", default="", help="userData 目录（用来核对 SQLite 文件真的建在这）")
-    parser.add_argument("--log-dir", default="")
+    parser.add_argument("--existing-mysql", action="store_true", help="验证已配置的旧 MySQL 用户直接进入控制台")
+    parser.add_argument("--expect-version", help="检查实际运行的后端版本")
+    parser.add_argument("--exercise", action="store_true", help="仅供隔离 SQLite 验收，注册临时账号并操作游戏")
     args = parser.parse_args()
 
+    if args.existing_mysql and (args.env_file or args.exercise or not args.expect_version):
+        parser.error("旧配置验收需要 --expect-version，不能填写新配置或创建账号")
+    if args.exercise and (args.env_file or not args.userdata or not args.expect_version):
+        parser.error("开局验收仅限带 --userdata 和 --expect-version 的临时 SQLite")
     mysql_mode = bool(args.env_file)
     env_values = load_env_file(args.env_file) if mysql_mode else {}
     if mysql_mode and not env_values.get("HNE_MYSQL_PASSWORD"):
         print("× 给定的 .env 里没有 HNE_MYSQL_PASSWORD，没法拿它做 MySQL 模式的验收")
         return 2
-    print(f"  验收模式：{'MySQL（可选形态）' if mysql_mode else '零配置（默认形态 · SQLite）'}")
+    mode = "旧 MySQL 配置" if args.existing_mysql else ("MySQL" if mysql_mode else "SQLite")
+    print(f"  验收模式：{mode}")
 
     deadline = asyncio.get_event_loop().time() + 60
     target = None
@@ -142,7 +183,12 @@ async def main() -> int:
         cdp = Cdp(ws)
         await cdp.call("Runtime.enable")
 
-        # 等页面把 yunmengSetup 暴露出来（preload 之后才会有）
+        if args.existing_mysql:
+            await check_console(cdp, args.expect_version, expected_backend="mysql")
+            await cdp.call("Page.close")
+            return 0
+
+        # 首次设置页的 preload 必须已就绪。
         ready = False
         deadline = asyncio.get_event_loop().time() + 60
         while asyncio.get_event_loop().time() < deadline:
@@ -165,7 +211,6 @@ async def main() -> int:
 
         fields = await cdp.eval("window.yunmengSetup.getFields().then(r => JSON.stringify(r.fields))", True)
         field_defs = json.loads(fields)
-        keys = [f["key"] for f in field_defs]
 
         # ★★ 必须在**真页面里**确认「随机生成」按钮真的画出来了（本轮真 bug 的墓碑）。
         #   之前这里只有下面那句"直接调 generate()"的填值 —— 它**绕过了按钮**，
@@ -236,57 +281,34 @@ async def main() -> int:
                 return 13
             print(f"  默认「本机文件（SQLite）」：{total_mysql} 个 MySQL 字段已隐藏并禁用 —— 一格都不用填")
 
-        values = {f["key"]: (f.get("default") or "") for f in field_defs}
-        from_env = 0
-        for key in keys:
-            if env_values.get(key):
-                values[key] = env_values[key]
-                from_env += 1
-        # 生成型字段（密钥）：这里仍然走"生成器"，因为要的是可复现的自动化填值；
-        # 但**按钮是否存在**已经由上面那条断言单独守住了（两件事分开测，别互相掩盖）。
-        # ★ 零配置模式下**刻意一个密钥都不填** —— 留给后端自己生成，
-        #   这正是"安装即用"要验的那条路（`ensure_secrets` 会被真正执行一次）。
         if mysql_mode:
-            for f in field_defs:
-                if f.get("generatable") and not (values.get(f["key"]) or "").strip():
-                    values[f["key"]] = await cdp.eval(
-                        f"window.yunmengSetup.generate({json.dumps(f['key'])})", True
-                    )
+            # 仅给 MySQL 测试填值。SQLite 必须使用用户首次看到的原始表单。
+            values = {f["key"]: env_values.get(f["key"]) or f.get("default") or "" for f in field_defs}
+            values["HNE_DB_BACKEND"] = "mysql"
+            for field in field_defs:
+                key = field["key"]
+                if field.get("generatable") and not str(values[key]).strip():
+                    values[key] = await cdp.eval(f"window.yunmengSetup.generate({json.dumps(key)})", True)
+            await cdp.eval("""(values => {
+                for (const [key, value] of Object.entries(values)) {
+                    const el = document.getElementById('f-' + key);
+                    if (!el) continue;
+                    el.value = value;
+                    el.dispatchEvent(new Event('input', {bubbles:true}));
+                    el.dispatchEvent(new Event('change', {bubbles:true}));
+                }
+            })(%s)""" % json.dumps(values))
 
-        # ★★ 填值的**方式**很关键（这里返工过一次，值得写清楚）：
-        #   必须把值写进**页面上的输入框**，再触发提交让页面自己去 collect()。
-        #   第一版是"把 values 直接交给 window.yunmengSetup.save(values)"——
-        #   对零配置没影响（反正不填），但在 MySQL 模式下**页面上的输入框始终是空的**，
-        #   于是页面的本地体检（gateLocal → precheck）读到空口令，直接拦下：
-        #       "先补上这几项再试：MySQL 口令"
-        #   而脚本还傻乎乎地"点了按钮"，报出来的现象是"保存没成功"，
-        #   看起来像功能坏了 —— 实际是**验收脚本没走用户走的那条路**。
-        #   ★ 又一条同类教训：验收要在**真页面上**把该填的填进去，
-        #     不能替用户把活干了（上一轮「随机生成」按钮就是这么被漏掉的）。
-        filled = await cdp.eval(
-            "(() => { const v = %s; let n = 0;"
-            " for (const k of Object.keys(v)) {"
-            "   const el = document.getElementById('f-' + k);"
-            "   if (!el) continue;"
-            "   el.value = v[k];"
-            "   el.dispatchEvent(new Event('input', { bubbles: true }));"
-            "   el.dispatchEvent(new Event('change', { bubbles: true }));"
-            "   n++;"
-            " } return n; })()" % json.dumps(values)
-        )
-        print(f"  表单字段 {len(field_defs)} 个（其中 {from_env} 个取自 --env-file），已填进页面 {filled} 个")
-
-        # ★★ 走用户真正走的那条路：**点「保存并开始」按钮**（而不是直接调 save()）。
-        #   第一版验收直接调 save()，于是"按钮本身坏没坏"完全看不见 —— 同类事故
-        #   本项目已经踩过一次（「随机生成」按钮从来没被创建过，验收却全绿）。
-        await cdp.eval("document.getElementById('form').requestSubmit()")
-        await asyncio.sleep(1.5)
-        btn_state = await cdp.eval("document.getElementById('btn-save').disabled")
-        status_text = str(await cdp.eval("document.getElementById('status').textContent") or "")
-        if btn_state is None:
-            print("× 找不到「保存并开始」按钮 —— 用户就没有可点的入口")
+        clicked = await cdp.eval("""(() => {
+            const button = document.getElementById('btn-save');
+            if (!button || button.disabled) return false;
+            button.click();
+            return true;
+        })()""")
+        if not clicked:
+            print("× 找不到可用的「保存并开始」按钮")
             return 16
-        print(f"  已点击「保存并开始」（按钮进入 disabled={btn_state}），页面提示：{status_text.splitlines()[0][:60] if status_text else '(空)'}")
+        print("  已点击「保存并开始」")
 
         # 按钮那条路是"发射后不管"，但结论与导航都能从页面上观察到：
         # 保存失败时按钮会被重新启用并显示红字，成功时页面会导航走。
@@ -339,6 +361,11 @@ async def main() -> int:
                     return 21
             print("  ★ 自动生成密钥成功：.secrets.env 里两个键都在（值不打印）")
 
+        if args.expect_version:
+            await check_console(
+                cdp, args.expect_version, exercise=args.exercise, expected_backend="mysql" if mysql_mode else "sqlite"
+            )
+
         # 控制台得真的渲染出来（拿标题当证据，别只信 URL）
         title = await cdp.eval("document.title")
         has_app = await cdp.eval("Boolean(document.querySelector('main, #app, .app-shell'))")
@@ -346,6 +373,9 @@ async def main() -> int:
             print(f"× 控制台页面没有渲染出内容（title={title!r}）")
             return 9
         print(f"  控制台已渲染（title={title!r}）")
+        if args.expect_version:
+            # 隐藏窗口没有可供 CloseMainWindow 查找的可见句柄，让 Chromium 正常关窗。
+            await cdp.call("Page.close")
 
     print("  [√] CDP 验收通过")
     return 0

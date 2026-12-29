@@ -814,7 +814,8 @@ async function startBackend() {
   //    于是**默认路径（不指定端口）直接启动失败**，而显式指定端口时一切正常。
   //    我自己的验收脚本恰好都显式传了端口，所以这条新默认路径从没被走过。
   //    教训：**改了默认值，就必须测新的默认值**，不能只测旧的那条。
-  if (preferred !== null && await isPortBusy(preferred, '127.0.0.1')) {
+  const preferredBusy = preferred !== null && await isPortBusy(preferred, '127.0.0.1');
+  if (preferredBusy) {
     const existing = await waitForHealth({
       url: healthUrl(preferred),
       timeoutMs: 8000,
@@ -841,17 +842,9 @@ async function startBackend() {
   }
 
   // ---- 情况 2：需要我们自己起一个 ----
-  const freePort = await pickFreePort({ host: '127.0.0.1' });
-  // ★★ 关键：只有**用户显式指定了端口**时才去判断"它是否空闲"。
-  //    默认（preferred === null）就直接用系统刚分配的空闲端口。
-  //    第一版这里写的是 `preferredIsFree: !(await isPortBusy(preferred, ...))` ——
-  //    于是默认路径会把 `null` 传给 `net.connect({ port: null })`，
-  //    抛 `The "options.port" property must be one of type number or string`。
-  //    上面那句"已有后端"的探测我加了 null 守卫，**却漏了这一句** ——
-  //    同一个空值在两处使用，只守了一处。这是本轮最该记住的教训。
-  const preferredIsFree = preferred === null
-    ? false
-    : !(await isPortBusy(preferred, '127.0.0.1'));
+  // 指定端口空闲时复用探测结果。只有等待过健康检查才需要重新确认。
+  const preferredIsFree = preferred !== null && (!preferredBusy || !(await isPortBusy(preferred, '127.0.0.1')));
+  const freePort = preferredIsFree ? null : await pickFreePort({ host: '127.0.0.1' });
   const chosen = choosePort({
     preferredPort: preferred,
     freePort,
@@ -1118,16 +1111,12 @@ function iconOptions() {
   return {};
 }
 
-function createWindow() {
-  mainWindow = new BrowserWindow({
-    width: 1440,
-    height: 900,
-    minWidth: 1024,
-    minHeight: 680,
+// 启动页与首次设置页复用相同的隔离选项和外链处理。窗口关闭回调只影响自身。
+function createShellWindow(options) {
+  const win = new BrowserWindow({
+    ...options,
     show: false,
-    backgroundColor: '#0a0d17', // 与「星云暗涌」的 --bg 一致，避免启动时闪白
-    title: '云梦枢',
-    autoHideMenuBar: false,
+    backgroundColor: '#0a0d17',
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
@@ -1138,22 +1127,20 @@ function createWindow() {
     },
     ...iconOptions(),
   });
-
-  mainWindow.once('ready-to-show', () => {
-    mainWindow.show();
-  });
-
-  mainWindow.on('closed', () => {
-    mainWindow = null;
-  });
-
-  // ★ 外链一律交给系统浏览器：控制台里如果有指向文档/厂商的链接，
-  //   绝不能在 Electron 窗口里打开（那等于把外部页面当成应用的一部分）。
-  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+  win.once('ready-to-show', () => { if (!win.isDestroyed()) win.show(); });
+  win.on('closed', () => { if (mainWindow === win) mainWindow = null; });
+  win.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https?:/i.test(url)) shell.openExternal(url);
     return { action: 'deny' };
   });
+  return win;
+}
 
+function createWindow() {
+  mainWindow = createShellWindow({
+    width: 1440, height: 900, minWidth: 1024, minHeight: 680,
+    title: '云梦枢', autoHideMenuBar: false,
+  });
   mainWindow.loadFile(paths.loadingPage);
   return mainWindow;
 }
@@ -1166,33 +1153,10 @@ function createWindow() {
  *   设置成功后主进程把它导航到控制台 URL（见 finishSetup）。
  */
 function createSetupWindow() {
-  mainWindow = new BrowserWindow({
-    width: 940,
-    height: 780,
-    minWidth: 720,
-    minHeight: 560,
-    show: false,
-    backgroundColor: '#0a0d17',
-    title: '云梦枢 · 首次设置',
-    autoHideMenuBar: true, // 首次设置时菜单是干扰；进控制台后菜单照常
-    webPreferences: {
-      preload: path.join(__dirname, 'preload.js'),
-      contextIsolation: true,
-      nodeIntegration: false,
-      sandbox: true,
-      webviewTag: false,
-      spellcheck: false,
-    },
-    ...iconOptions(),
+  mainWindow = createShellWindow({
+    width: 940, height: 780, minWidth: 720, minHeight: 560,
+    title: '云梦枢 · 首次设置', autoHideMenuBar: true,
   });
-
-  mainWindow.once('ready-to-show', () => mainWindow.show());
-  mainWindow.on('closed', () => { mainWindow = null; });
-  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    if (/^https?:/i.test(url)) shell.openExternal(url);
-    return { action: 'deny' };
-  });
-
   setStep('setup');
   mainWindow.loadFile(paths.setupPage);
   return mainWindow;
@@ -1307,6 +1271,16 @@ function buildMenu() {
     {
       label: '视图',
       submenu: [
+        {
+          label: '全局查找与常用项目',
+          accelerator: 'CmdOrCtrl+Shift+F',
+          click: () => {
+            if (mainWindow && !mainWindow.isDestroyed() && state.phase === 'ready') {
+              mainWindow.webContents.send('app:find');
+            }
+          },
+        },
+        { type: 'separator' },
         { role: 'resetZoom', label: '实际大小' },
         { role: 'zoomIn', label: '放大' },
         { role: 'zoomOut', label: '缩小' },

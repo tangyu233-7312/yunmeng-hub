@@ -1,6 +1,6 @@
 # 云梦枢接手指南
 
-先执行 `git status -sb`，检查已有改动。入口是 [README](README.md)，更细的路径见 [项目结构](docs/项目结构.md)。面向用户的界面、说明和提交信息默认用中文。
+先执行 `git status -sb`，检查已有改动。入口是 [README](README.md)，首次接手按[交接指南](docs/交接指南.md)验证，模块说明见[项目结构](docs/项目结构.md)。面向用户的界面、说明和提交信息默认用中文。
 
 ## 快速定位
 
@@ -10,22 +10,15 @@
 
 ## 第一次接手
 
-在干净的 Windows 副本中，从仓库根目录执行。使用 Python 3.13 和 Node.js 24 或更高版本。只运行 Web 应用时可跳过 Node。首次验证可能需要下载 MiniLM。
-
-```powershell
-python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
-.\.venv\Scripts\python.exe scripts\verify_zero_config.py
-.\.venv\Scripts\python.exe -m pytest -q tests/test_console.py tests/test_chat_browser.py
-```
-
-零配置检查应在临时目录建库、生成密钥并完成向量写入与检索。浏览器测试使用本机 Edge 或 Chrome，缺少浏览器时会跳过。需要手工打开界面时按 [快速开始](docs/快速开始.md) 启动，确认 `/health` 的组件和 `/console/` 页面可用。
+按[空白副本验证](docs/交接指南.md#从空白副本验证)安装依赖并实际运行零配置和浏览器检查。不要将现有配置、数据库或模型凭据复制进测试目录。只运行 Web 应用时可按[快速开始](docs/快速开始.md)操作。
 
 ## 按任务定位
 
 | 任务 | 从这里开始 | 优先验证 |
 |---|---|---|
 | 网页导航、阅读、样式 | `web/index.html`、`web/js/app.js`、`web/js/folio.js`、`web/css/edition.css` | `tests/test_console.py`、`tests/test_chat_browser.py` |
+| 游戏规则、存档与交互 | `app/narrative/game/`、`web/js/game.js`、`web/examples/game-travel.json` | `tests/test_game.py`、`tests/test_chat_browser.py` |
+| 全局查找与固定 | `app/api/v1/workspace.py`、`web/js/workspace.js` | `tests/test_workspace.py`、`tests/test_chat_browser.py` |
 | 专属主题、CSS 插件 | `web/js/views/plugins.js`、`app/services/plugin_service.py`、`app/api/v1/plugins.py` | `tests/test_plugins.py` 和浏览器测试 |
 | 会话、流式、分支 | `app/api/v1/narrative.py`、`app/narrative/engine.py`、`app/narrative/timeline.py`、`web/js/views/chat.js` | `tests/test_narrative.py`、`tests/test_branch.py`、`tests/test_story_integrity.py`、桌面测试 |
 | 记忆与上下文 | `app/narrative/` 的 `memory.py`、`retrieval.py`、`summary.py`、`context_manager.py` | `tests/test_memory.py`、`tests/test_retrieval.py`、`tests/test_summary.py` |

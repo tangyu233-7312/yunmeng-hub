@@ -148,9 +148,10 @@ def scan_candidates(
 
         keys = [str(k).strip().lower() for k in (entry.get("keys") or [])]
         keys = [k for k in keys if k]
-        if not keys:
+        auto = not keys and getattr(book, "game_filtered", False) and entry.get("_game_hit")
+        if not keys and not auto:
             continue
-        matched = tuple(key for key in keys if key in haystack)
+        matched = ("游戏条件",) if auto else tuple(key for key in keys if key in haystack)
         if not matched:
             continue
 

@@ -28,7 +28,7 @@ from typing import Any
 
 from loguru import logger
 from pydantic import ValidationError
-from sqlalchemy import delete, func, or_, select
+from sqlalchemy import Row, delete, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import (
@@ -158,9 +158,16 @@ def list_cards(
     sort: str = "recent",
     limit: int = DEFAULT_LIMIT,
     offset: int = 0,
-) -> tuple[list[CharacterCard], int]:
+    games_only: bool = False,
+) -> tuple[list[Row], int]:
     """分页查询角色卡，返回 (当前页数据, 总条数)。"""
     conditions = _build_filters(user_id, scope, q, tag)
+    c = CharacterCard
+    key = "$.extensions.hne.game"
+    game_type = (func.json_type(c.extra_data, key) if db.get_bind().dialect.name == "sqlite"
+                 else func.json_type(func.json_extract(c.extra_data,key)))
+    if games_only:
+        conditions.append(func.lower(game_type) == "object")
 
     # 先查总数：total 用于前端渲染分页控件，必须是「满足条件的全部条数」，
     # 而不是本页条数
@@ -168,14 +175,23 @@ def list_cards(
         select(func.count()).select_from(CharacterCard).where(*conditions)
     ) or 0
 
-    statement = (
-        select(CharacterCard)
+    # 先对 ID 排序分页。不要把立绘、音乐和游戏规则等大字段拉进卡库或排序缓冲。
+    ids = (
+        select(c.id)
         .where(*conditions)
         .order_by(*_order_by(sort))
         .limit(limit)
         .offset(offset)
+        .subquery()
     )
-    rows = list(db.scalars(statement).all())
+    statement = (
+        select(c.id,c.user_id,c.name,c.avatar_url,c.description,c.tags,c.is_public,
+               c.greeting,c.world_book_id,c.created_at,c.updated_at,
+               func.lower(game_type).label("game_type"))
+        .join(ids, ids.c.id == c.id)
+        .order_by(*_order_by(sort))
+    )
+    rows = list(db.execute(statement))
     return rows, int(total)
 
 
@@ -270,6 +286,10 @@ def _sanitize_extensions(extensions: Any) -> Any:
     if not isinstance(extensions, dict):
         return extensions
     hne = extensions.get("hne")
+    if isinstance(hne, dict) and hne.get("game") is not None:
+        from app.narrative.game.rules import parse
+
+        parse(hne["game"])
     if not isinstance(hne, dict) or "vn" not in hne:
         return extensions
     from app.narrative import vn as vn_mod
@@ -606,7 +626,7 @@ def _greeting_preview(greeting: str | None) -> str | None:
 
 
 def serialize_brief(
-    row: CharacterCard,
+    row: Row,
     *,
     viewer_id: int,
     session_count: int = 0,
@@ -624,6 +644,7 @@ def serialize_brief(
         "is_owner": row.user_id == viewer_id,
         "session_count": session_count,
         "has_greeting": bool(row.greeting),
+        "game_enabled": row.game_type == "object",
         "greeting_preview": _greeting_preview(row.greeting),
         # 只给世界书的名字，不给条目正文（列表要轻）
         "world_book_name": world_book_name,
@@ -967,7 +988,9 @@ def export_card(
     original_extensions = extra_data.get("extensions")
     extensions = dict(original_extensions) if isinstance(original_extensions, dict) else {}
 
-    hne: dict = {}
+    hne: dict = dict(extensions["hne"]) if isinstance(extensions.get("hne"), dict) else {}
+    for name in ("background", "speaking_style", "avatar_url"):
+        hne.pop(name, None)
     if row.background:
         hne["background"] = row.background
     if row.speaking_style:
@@ -976,6 +999,8 @@ def export_card(
         hne["avatar_url"] = row.avatar_url
     if hne:
         extensions[HNE_EXTENSION_KEY] = hne
+    elif isinstance(extensions.get(HNE_EXTENSION_KEY), dict):
+        extensions.pop(HNE_EXTENSION_KEY)
 
     data["extensions"] = extensions
 

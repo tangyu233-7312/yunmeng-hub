@@ -43,7 +43,10 @@ const embedded = document.body?.dataset?.webVersion || '';
 (async () => {
   try {
     // cache: 'no-store' —— 这一步的目的就是绕过缓存问到真话，绝不能走缓存
-    const response = await fetch(TARGET, { cache: 'no-store' });
+    let response = await fetch(TARGET, { method: 'HEAD', cache: 'no-store' });
+    if (response.status === 405 || response.status === 501) {
+      response = await fetch(TARGET, { cache: 'no-store' });
+    }
     const live = response.headers.get('X-HNE-Web-Version') || '';
     if (!live || !embedded || live === embedded) return;
 

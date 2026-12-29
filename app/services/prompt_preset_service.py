@@ -24,7 +24,7 @@ from __future__ import annotations
 from typing import Any
 
 from sqlalchemy import func, select, update
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer, load_only
 
 from app.core.exceptions import BadRequestError, NotFoundError
 from app.db.models import PromptPreset, User
@@ -67,8 +67,9 @@ def _notes_of(row: PromptPreset) -> list[str]:
     return [line for line in (row.import_notes or "").splitlines() if line.strip()]
 
 
-def to_brief(row: PromptPreset) -> PresetBrief:
-    config = _config_of(row)
+def to_brief(row: PromptPreset, *, config=None) -> PresetBrief:
+    if config is None:
+        config = _config_of(row)
     return PresetBrief(
         id=row.id,
         name=row.name,
@@ -88,7 +89,7 @@ def to_brief(row: PromptPreset) -> PresetBrief:
 
 def to_detail(row: PromptPreset) -> PresetDetail:
     config = _config_of(row)
-    brief = to_brief(row)
+    brief = to_brief(row, config=config)
     return PresetDetail(
         **brief.model_dump(),
         blocks=[block_to_out(b) for b in sorted(config.blocks, key=lambda b: b.order_index)],
@@ -100,10 +101,11 @@ def to_detail(row: PromptPreset) -> PresetDetail:
 def list_presets(db: Session, user_id: int) -> list[PromptPreset]:
     # ★ 顺手确保内置守卫预设存在：用户第一次打开「提示词预设」页就能看到它、
     #   并且可以立刻改或删（用户明确要求"这些默认预设也能在预设管理里改"）。
-    ensure_builtin(db, user_id)
+    ensure_builtin(db, user_id, brief=True)
     return list(
         db.scalars(
             select(PromptPreset)
+            .options(defer(PromptPreset.import_notes))
             .where(PromptPreset.user_id == user_id)
             .order_by(
                 # ★ 内置守卫预设排在**最后**：它是系统行，不是用户自己的作品；
@@ -141,16 +143,16 @@ def resolve_for_session(db: Session, session_row: Any) -> PromptPreset | None:
     if session_row is None:
         return None
     preset_id = getattr(session_row, "prompt_preset_id", None)
+    p = PromptPreset
+    stmt = select(p).options(load_only(p.id, p.name, p.source_format, p.config)).where(
+        p.user_id == session_row.user_id
+    )
     if preset_id:
-        row = db.scalar(
-            select(PromptPreset).where(
-                PromptPreset.id == preset_id,
-                PromptPreset.user_id == session_row.user_id,
-            )
-        )
-        if row is not None:
-            return row
-    return get_active(db, session_row.user_id)
+        bound = p.id == preset_id
+        stmt = stmt.where(bound | p.is_active.is_(True)).order_by(bound.desc())
+    else:
+        stmt = stmt.where(p.is_active.is_(True))
+    return db.scalar(stmt.limit(1))
 
 
 # ==================================================================
@@ -190,13 +192,18 @@ def _make_builtin(db: Session, user_id: int) -> PromptPreset:
     return row
 
 
-def ensure_builtin(db: Session, user_id: int) -> PromptPreset | None:
+def ensure_builtin(db: Session, user_id: int, *, brief: bool = False) -> PromptPreset | None:
     """确保内置守卫预设存在（第一次用到时自动建一份）。
 
     ★ 用户主动删过（`builtin_preset_dismissed`）就**不再重建** ——
       否则"删除"按钮就是假的。想恢复得自己点「还原」。
     """
-    row = get_builtin(db, user_id)
+    if brief:
+        row = db.scalar(select(PromptPreset).options(load_only(PromptPreset.id)).where(
+            PromptPreset.user_id == user_id, PromptPreset.is_builtin.is_(True)
+        ))
+    else:
+        row = get_builtin(db, user_id)
     if row is not None:
         return row
     user = db.get(User, user_id)

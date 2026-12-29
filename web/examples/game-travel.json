@@ -1,0 +1,94 @@
+{
+  "spec": "chara_card_v2",
+  "spec_version": "2.0",
+  "data": {
+    "name": "雾谷驿站 · 游戏示例",
+    "description": "在雾谷经营驿站。你扮演当地居民和旁白。以游戏记录为准，不替旅人作决定。",
+    "first_mes": "<div><p>车站背后藏着一条古道。米娅手里的地图还缺最后一角。</p><p>手头有 <span data-game-bind=\"stats.coin\">60</span> 枚银币。</p><button data-game=\"survey\">查探古道</button></div>",
+    "tags": ["冒险", "经营", "游戏模式"],
+    "character_book": {
+      "name": "雾谷见闻",
+      "entries": [
+        {"keys": [], "content": "铜铃是雾谷旧站的信物，佩戴者可以凭铃在各地驿站借宿。", "enabled": true, "extensions": {"hne": {"when": {"items.bell": {"gte": 1}}}}}
+      ]
+    },
+    "extensions": {
+      "hne": {
+        "background": "山谷两端是旧车站和渡口。",
+        "game": {
+          "version": 1,
+          "title": "雾谷驿站",
+          "opening": "渡口断了药。米娅把一枚磨旧的扳手放在桌上。「先去市集买些草药，还是看看山后的路？」",
+          "theme": {"surface":"#181924","accent":"#e7b984","ink":"#f3ecdf"},
+          "stats": {
+            "hp": {"label":"生命","start":20,"max":20},
+            "coin": {"label":"银币","start":60},
+            "craft": {"label":"手艺","start":3},
+            "power": {"label":"力量","start":2}
+          },
+          "health":"hp", "currency":"coin", "attack":"power",
+          "minute": 480, "weather":["晴","小雨","雾"],"seasons":["春","夏","秋","冬"],"season_days":7,
+          "start":"station",
+          "places": {
+            "station": {"name":"旧驿站","x":16,"y":55,"routes":{"port":{"via":"渡船","minutes":40,"cost":{"coin":3},"when":{"vars.river.closed":false}},"path":{"minutes":20}},"shop":{"herb":5,"blade":1,"pill":0}},
+            "port": {"name":"白帆渡口","x":73,"y":81,"terrain":"石堤","defense":1,"routes":{"station":{"via":"步行","minutes":90},"ridge":{"via":"山地列车","minutes":15,"cost":{"coin":3}}},"shop":{"herb":1,"pill":0},"factor":160},
+            "path": {"name":"古道","x":32,"y":12,"hidden":true,"routes":{"station":{},"port":{"via":"山道","minutes":20},"ridge":{"via":"栈道","minutes":60}}},
+            "ridge":{"name":"白石岭","x":86,"y":12,"terrain":"松林","routes":{"port":{"via":"下山小径","minutes":35},"path":{"via":"栈道","minutes":60}}}
+          },
+          "scenes": {
+            "station":{"name":"旧驿站","text":"商队的风铃响个不停。"},
+            "path":{"name":"古道","landscape":"ridge","text":"草木深处传来铁甲声。"},
+            "ridge":{"name":"白石岭","landscape":"ridge","text":"白石岭的信号台已经沉默了十年。"},
+            "port":{"name":"白帆渡口","landscape":"harbor","html":"<div>渡口医馆　<button data-game=\"panel:市集\">查看药铺</button>　<button data-game=\"panel:任务\">查看悬赏</button></div>"}
+          },
+          "items":{
+            "herb":{"name":"草药","weight":1,"price":4},
+            "pill":{"name":"药膏","weight":1,"price":12,"use":{"add":{"hp":8},"text":"敷上药膏，伤口清凉。"}},
+            "blade":{"name":"短刀","weight":2,"quality":"精制","slot":"主手","durability":4,"bonus":{"power":3},"price":10},
+            "bell":{"name":"古铜铃","quality":"遗物","slot":"挂饰","bonus":{"craft":2}}
+          },
+          "capacity":15, "inventory":{"herb":1},
+          "recipes":{
+            "potion":{"name":"药膏","ingredients":{"herb":2},"output":{"pill":1}},
+            "split":{"name":"药膏","salvage":true,"ingredients":{"pill":1},"output":{"herb":1}}
+          },
+          "people":{
+            "mia":{"name":"米娅","home":"station","role":"机械师","goal":"修复雾谷邮路","dialogue":"「铁甲兽抬起前爪时，最好先躲在石堤后面。」","hire":5,"wage":2,"bonus":{"craft":4},"ties":{"li":"师父"}},
+            "li":{"name":"老李","home":"port","role":"药商","schedule":{"6":"port","19":"station"},"goal":"为渡口备药","dialogue":"「一盒药膏就能解燃眉之急。」"}
+          },
+          "properties":{"inn":{"name":"驿站客房","place":"station","price":25,"income":8,"staff":1}},
+          "ventures":{
+            "post":{"name":"邮局","aliases":["办邮局","开一家邮局","开邮局"],"price":18,"staff":1,"income":7,"upkeep":1,"upgrade":15,"when":{"location":"station"}}
+          },
+          "events":{
+            "closure":{"title":"河谷涨水","delay":1440,"duration":720,"effect":{"text":"渡口封渡半日，古道仍然开放。","set":{"river.closed":true}},"expire":{"text":"水位回落，渡船复航。","set":{"river.closed":false}}},
+            "trade":{"title":"商队来信","when":{"business.post":{"gte":1}},"delay":60,"effect":{"text":"你的邮局接到了第一份长途委托。","set":{"邮路.通商":true},"add":{"coin":3}}},
+            "caravan":{"title":"驮队入镇","when":{"day":{"gte":3}},"cooldown":4320,"effect":{"text":"商队补进一批草药，谷地商会的影响力上升。","stock":{"station":{"herb":4}},"increment":{"势力.商会":1}}}
+          },
+          "quests":{
+            "signal":{"name":"断线的哨塔","kind":"委托","description":"去白石岭修好信号台，米娅可以帮你。","when":{"location":"station"},"complete":{"location":"ridge","vars.信号台":true},"reward":{"add":{"coin":12},"bond":{"mia":2},"text":"山下的站台亮起两盏回应灯。"}},
+            "delivery":{"name":"渡口急件","kind":"悬赏","description":"三天内带一盒药膏抵达渡口。","when":{"location":"station","day":{"lte":3}},"complete":{"location":"port","items.pill":{"gte":1}},"fail":{"day":{"gt":3}},"reward":{"add":{"coin":18},"bond":{"li":3},"text":"药商付了勘路费。"},"penalty":{"bond":{"li":-1},"text":"商队已另请他人。"}}
+          },
+          "enemies":{
+            "beast":{"name":"铁甲兽","hp":12,"intents":{"冲撞":4,"蓄力":0,"跃击":8},"reward":{"give":{"bell":1},"add":{"coin":12},"text":"你在旧邮袋里找到一枚古铜铃。"},"loss":{"travel":"station","add":{"hp":8},"text":"有人把你送回旧驿站。"},"escape":{"travel":"station"}}
+          },
+          "variables":{"river.closed":false,"信号台":false},
+          "improvise":"attempt",
+          "actions":{
+            "relay":{"label":"修复信号台","when":{"location":"ridge","vars.信号台":{"ne":true}},"minutes":30,"check":{"stat":"craft","dc":12},"success":{"set":{"信号台":true},"text":"天线在风中转动，断断续续的问候从杂音里浮了出来。"},"failure":{"text":"接点锈住了。你重新磨亮铜片，准备再试一次。"}},
+            "attempt":{"label":"临场应变","description":"尝试菜单外的做法。得到灵感或损失一点生命，不会直接获得未经规则允许的物品。","hidden":true,"minutes":20,"check":{"stat":"craft","dc":12},"success":{"text":"尝试奏效，获得一点灵感。","increment":{"灵感":1}},"failure":{"text":"尝试受挫，擦伤了手。","add":{"hp":-1}}},
+            "survey":{"label":"查探古道","aliases":["探路","寻找山路"],"when":{"location":"station"},"minutes":30,"check":{"stat":"craft","dc":13},"success":{"discover":["path"],"text":"石阶露出一角，行图上多了一条路。"},"failure":{"add":{"hp":-1},"text":"雾太厚，荆棘划破了手。"}},
+            "fight":{"label":"迎战铁甲兽","when":{"location":"path","items.bell":0},"success":{"encounter":"beast","text":"铁甲兽堵住山道。"}},
+            "slash":{"label":"突进斩","combat":true,"damage":7,"cooldown":3,"minutes":1,"check":{"stat":"power","dc":10}},
+            "mail":{"label":"派送首批商信","when":{"vars.邮路.通商":true},"once":true,"minutes":120,"success":{"add":{"coin":10},"bond":{"li":2},"text":"商队按约付了十枚银币。"}},
+            "rest":{"label":"疗伤","cost":{"coin":2},"minutes":60,"success":{"add":{"hp":8},"text":"有人为你包扎了伤口。"}}
+          },
+          "codex":{
+            "bell":{"name":"铜铃归来","category":"成就","description":"找回旧邮路的信物。","when":{"items.bell":{"gte":1}}},
+            "pact":{"name":"旅店主人","category":"结局","description":"客房里又亮起了灯。旅程仍可继续。","when":{"owns.inn":true,"team":{"gte":1}}}
+          }
+        }
+      }
+    }
+  }
+}

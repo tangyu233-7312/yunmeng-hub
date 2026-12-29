@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -58,10 +59,24 @@ def _frontend_version(web_dir: Path) -> str:
         · 不用把每个文件读一遍，一次 os.scandir 就够了（结果还带缓存）。
     """
     parts: list[str] = []
-    for path in sorted(web_dir.rglob("*")):
-        if path.is_file():
-            stat = path.stat()
-            parts.append(f"{path.relative_to(web_dir).as_posix()}:{int(stat.st_mtime)}:{stat.st_size}")
+    pending = [(str(web_dir), "")]
+    while pending:
+        directory, prefix = pending.pop()
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    name = prefix + entry.name
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append((entry.path, name + "/"))
+                    elif entry.is_file():
+                        try:
+                            info = entry.stat()
+                        except FileNotFoundError:
+                            continue  # 开发时编辑器可能正在替换文件
+                        parts.append(f"{name}:{info.st_mtime_ns}:{info.st_size}")
+        except FileNotFoundError:
+            continue
+    parts.sort()
     # 文件列表为空时也要给出一个稳定值，避免返回 None 让模板渲染出 __WEB_VERSION__
     return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:12] if parts else "0"
 
@@ -121,6 +136,15 @@ class NoCacheStaticFiles(StaticFiles):
         web_dir = Path(self.directory)
         index = web_dir / "index.html"
         version = _web_version_cached(web_dir)
+        headers = {
+            "Cache-Control": "no-store, must-revalidate",
+            "X-HNE-Web-Version": version,
+        }
+        if scope["method"] == "HEAD" and index.is_file():
+            # 启动守卫只需版本号，省去模板渲染和二次传输。未生成正文时省略长度。
+            response = Response(media_type="text/html", headers=headers)
+            del response.headers["content-length"]
+            return response
         try:
             html = index.read_text(encoding="utf-8").replace(WEB_VERSION_PLACEHOLDER, version)
             # SQLite 的 CURRENT_TIMESTAMP 是 UTC。应用自行写入的活动时间仍遵循本地时钟。
@@ -128,10 +152,6 @@ class NoCacheStaticFiles(StaticFiles):
         except OSError:  # pragma: no cover - 文件被删/无权限时给可读的错误
             logger.error("前端入口页读取失败: {}", index)
             return Response("前端入口页读取失败", status_code=500, media_type="text/plain; charset=utf-8")
-        headers = {
-            "Cache-Control": "no-store, must-revalidate",
-            "X-HNE-Web-Version": version,
-        }
         return Response(html, media_type="text/html; charset=utf-8", headers=headers)
 
 

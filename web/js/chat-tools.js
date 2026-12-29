@@ -112,19 +112,22 @@ window.addEventListener('hne-session-end', () => {
 export async function exportStory(detail, format, signal) {
   // 始终从服务端重新读取整条世界线。只导出阅读所需字段，不写入模型配置或推理内容。
   const head = await detailPage(detail.id, signal);
-  let rows = head.messages;
+  const pick = ({ role, content, translation, created_at }) => ({
+    role, content: translation?.display === 'content' ? content : (translation?.text || content), created_at,
+  });
+  const pages = [head.messages.map(pick)];
+  let before = head.messages[0]?.id;
   let more = head.messages_truncated;
-  while (more && rows.length) {
+  while (more && before) {
     const page = await api.get(`/narrative/sessions/${head.id}/messages`,
-      { before_id: rows[0].id, limit: 200 }, { signal });
-    if (!page.items.length) break;
-    rows = page.items.concat(rows);
+      { before_id: before, limit: 200 }, { signal });
+    if (!page.items.length || page.items[0].id >= before) break;
+    before = page.items[0].id;
+    pages.push(page.items.map(pick));
     more = page.has_more;
   }
-  if (rows.length !== head.messages_total) throw new Error('对话已变化，请刷新后重新导出');
-  const messages = rows.map(({ role, content, translation, created_at }) => ({
-    role, content: translation?.display === 'content' ? content : (translation?.text || content), created_at,
-  }));
+  const messages = pages.reverse().flat();
+  if (more || messages.length !== head.messages_total) throw new Error('对话已变化，请刷新后重新导出');
   const story = { version: 1, title: head.title, messages };
   const data = format === 'json' ? JSON.stringify(story, null, 2)
     : ['# ' + head.title, ...messages.map(m =>
@@ -142,7 +145,7 @@ export function findMessages(detail, signal) {
   const url = `/narrative/sessions/${detail.id}/messages`;
   const name = role => role === 'user' ? '我' : detail.character_card?.name || '助手';
   const m = modal({
-    title: '查找会话原文',
+    title: '查找会话原文', width: 'story-lookup',
     bodyHTML: `<form class="story-find">
         <input type="search" autocomplete="off" aria-label="查找内容" maxlength="100" required
           placeholder="输入人物、地点或一段话">
@@ -186,7 +189,7 @@ export function findMessages(detail, signal) {
       cursor = data.items.at(-1)?.id;
       more.hidden = !data.has_more;
       note.textContent = list.childElementCount
-        ? `已显示 ${list.childElementCount} 条，按时间倒序。点选一条查看原文与前文。`
+        ? `已显示 ${list.childElementCount} 条，按时间倒序。点选一条查看前后文。`
         : '没有找到这段话，试试更短的关键词。';
     } catch (err) {
       if (controller.signal.aborted) return;
@@ -196,31 +199,60 @@ export function findMessages(detail, signal) {
   }
   $('form', m.body).onsubmit = e => { e.preventDefault(); search(false); };
   more.onclick = () => search(true);
-  list.onclick = async e => {
+  list.onclick = e => {
     const hit = e.target.closest('[data-hit]');
     if (!hit) return;
-    const id = Number(hit.dataset.hit);
+    const hits = [...list.children];
+    let index = hits.indexOf(hit), request;
     const context = modal({
-      title: '原文与前文',
-      bodyHTML: '<div class="hint">正在加载…</div>',
-      footHTML: '<button class="btn sec" data-close>返回结果</button>',
+      title: '原文与前后文', width: 'story-lookup',
+      footHTML: `<div class="hit-pager">
+        <button class="btn sec sm" data-newer aria-keyshortcuts="ArrowLeft">← 较新</button>
+        <output aria-live="polite"></output>
+        <button class="btn sec sm" data-older aria-keyshortcuts="ArrowRight">较早 →</button>
+      </div><button class="btn sec" data-close>返回结果</button>`,
     });
     m.signal.addEventListener('abort', context.close, { once: true, signal: context.signal });
-    try {
-      const page = await api.get(url, { before_id: id + 1, limit: 3 }, { signal: context.signal });
-      if (context.signal.aborted) return;
-      if (page.items.at(-1)?.id !== id) {
-        context.body.textContent = '这条消息已变更，请重新查找。';
-        return;
+    const newer = $('[data-newer]', context.foot), older = $('[data-older]', context.foot);
+    newer.onclick = () => display(index - 1);
+    older.onclick = () => display(index + 1);
+    context.root.addEventListener('keydown', event => {
+      if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+      if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+        event.preventDefault();
+        display(index + (event.key === 'ArrowLeft' ? -1 : 1));
       }
-      context.body.innerHTML = page.items.filter(x => x.role !== 'system').map(row => `
-        <article class="found-msg" ${row.id === id ? 'data-current' : ''}>
-          <strong>${esc(name(row.role))}</strong><p>${esc(row.content)}</p>
-        </article>`).join('');
-      const target = $('[data-current]', context.body);
-      if (target) context.body.scrollTop = Math.max(0, target.offsetTop - 85);
-    } catch (err) {
-      if (!context.signal.aborted) context.body.textContent = err.toDisplay?.() || '读取失败，请重试。';
+    });
+    async function display(next) {
+      if (!hits[next]) return;
+      index = next;
+      const current = hits[index];
+      const id = Number(current.dataset.hit);
+      const match = $('mark', current).textContent;
+      request?.abort();
+      request = new AbortController();
+      const signal = AbortSignal.any([context.signal, request.signal]);
+      newer.disabled = !index;
+      older.disabled = index === hits.length - 1;
+      $('output', context.foot).textContent = `${index + 1} / ${hits.length}`;
+      context.body.textContent = '正在读取…';
+      try {
+        const page = await api.get(`${url}/${id}/context`, null, { signal });
+        if (signal.aborted) return;
+        context.body.innerHTML = page.items.map(row => {
+          const text = row.content;
+          const i = row.id === id ? text.indexOf(match) : -1;
+          const body = i < 0 ? esc(text) :
+            `${esc(text.slice(0, i))}<mark>${esc(match)}</mark>${esc(text.slice(i + match.length))}`;
+          return `<article class="found-msg" ${row.id === id ? 'data-current' : ''}>
+            <strong>${esc(name(row.role))}</strong><p>${body}</p></article>`;
+        }).join('');
+        const target = $('mark', context.body) || $('[data-current]', context.body);
+        target?.scrollIntoView({ block: 'center' });
+      } catch (err) {
+        if (!signal.aborted) context.body.textContent = err.toDisplay?.() || '读取失败，请重试。';
+      }
     }
+    display(index);
   };
 }

@@ -62,7 +62,7 @@ def list_plugins(db: DbSession, current_user: CurrentUser) -> ApiResponse[Plugin
         total=len(rows),
         catalog=[
             PluginCatalogItem(**item)
-            for item in plugin_service.catalog_for(db, current_user.id)
+            for item in plugin_service.catalog_for(db, current_user.id, installed=rows)
         ],
         unsupported=[
             UnsupportedExtension(**item)

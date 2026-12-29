@@ -9,6 +9,7 @@
    ============================================================ */
 
 import { api } from 'hne/api';
+import { filterCatalog } from 'hne/workspace';
 import { icon } from 'hne/folio';
 import {
   $,
@@ -241,6 +242,11 @@ export async function renderProviders(root, ctx = {}) {
   renderState.refreshing = false;
   attachProviderListeners(root, renderState.signal);
   await refreshProviderList(root);
+  if (ctx.itemId && !ctx.signal?.aborted) {
+    const edit = $(`[data-view="providers"] [data-id="${Number(ctx.itemId)}"] [data-act="edit"]`, root);
+    if (edit) edit.click();
+    else toastErr('配置不可用，请刷新后重试');
+  }
 }
 
 /** 刷新列表（带并发保护）：重复调用会被忽略，因此不会重复重画、也不会叠加监听器。 */
@@ -249,11 +255,12 @@ async function refreshProviderList(root) {
   //   并发/连续两次刷新会各自重画一次 DOM，而重画前的监听器绑定会让
   //   委托监听器叠加 —— 点一次按钮就被分发 N 次、弹出 N 个一样的窗。
   if (renderState.refreshing) return;
+  const signal = renderState.signal;
   renderState.refreshing = true;
   try {
-    await renderProviderList(root, renderState.signal);
+    await renderProviderList(root, signal);
   } finally {
-    renderState.refreshing = false;
+    if (signal === renderState.signal) renderState.refreshing = false;
   }
 }
 
@@ -267,7 +274,7 @@ async function renderProviderList(root, signal) {
 
   let list;
   try {
-    list = await api.get('/providers', undefined, { timeoutMs: 20000 });
+    list = await api.get('/providers', undefined, { timeoutMs: 20000, signal });
   } catch (err) {
     if (!isCurrent()) return; // 已经切走了，别用旧数据覆盖新页面
     mountError(root, err.toDisplay ? err.toDisplay() : String(err), () =>
@@ -358,6 +365,11 @@ async function renderProviderList(root, signal) {
   );
 
   $('#btn-new', root).addEventListener('click', () => openForm(root, null));
+  filterCatalog(root, 'providers', list, p => [p.name, p.model_name, p.provider_type], [
+    ['使用中', p => p.is_active], ['已停用', p => !p.is_active],
+    ['连通失败', p => p.last_test_ok === false], ['未测试', p => p.last_test_ok == null],
+    ['密钥待检查', p => !p.has_api_key || !p.api_key_decryptable],
+  ]);
 }
 
 /**
@@ -381,7 +393,7 @@ function attachProviderListeners(root, signal) {
       if (!tr) return; // 不是列表里的按钮，交回给别处处理
       const id = Number(tr.dataset.id);
       // ★ 判断"还活着吗"认**当前**批次：刷新会换信号，用旧信号判断会让按钮"点了没反应"
-      const isStale = () => renderState.signal?.aborted ?? true;
+      const isStale = () => signal.aborted || renderState.signal !== signal;
       const restore = buttonLoading(btn);
 
       try {
@@ -591,11 +603,13 @@ function openForm(root, existing, onCreated = null) {
   });
 
   /* ---- 备用模型下拉：异步拉一次自己的配置列表（模板里拿不到列表） ---- */
+  let fallbackReady = false;
   (async () => {
     const select = $('#fallback-select', m.root);
     if (!select) return;
+    select.disabled = true;
     try {
-      const data = await api.get('/providers');
+      const data = await api.get('/workspace/options/providers', null, { signal: m.signal });
       const rows = (data.items || data || []).filter((p) => p.id !== existing?.id);
       for (const p of rows) {
         const opt = document.createElement('option');
@@ -604,12 +618,12 @@ function openForm(root, existing, onCreated = null) {
         if (existing?.fallback_provider_id === p.id) opt.selected = true;
         select.appendChild(opt);
       }
-      if (!rows.length) {
-        select.disabled = true;
-        select.title = '你只有这一个模型配置，先再加一个才能设备用模型';
-      }
+      fallbackReady = !existing?.fallback_provider_id || rows.some(p => p.id === existing.fallback_provider_id);
+      select.disabled = !rows.length || !fallbackReady;
+      if (!rows.length) select.title = '你只有这一个模型配置，先再加一个才能设备用模型';
+      if (!fallbackReady) select.options[0].textContent = '保留当前备用模型';
     } catch {
-      /* 拉不到就留空（不自动切换），不影响保存 */
+      select.options[0].textContent = '列表暂不可用，保留原配置';
     }
   })();
 
@@ -692,13 +706,12 @@ function openForm(root, existing, onCreated = null) {
       generation,
       is_default: v.is_default,
       is_active: v.is_active,
-      // ★ 每次都提交当前值：空串 = 解绑备用模型（后端用 model_fields_set 区分
-      //   "传了 null"与"没传"，所以这里必须显式给 null，否则永远取消不掉）
       stream_enabled: v.stream_enabled,
       // ★ 思考过程是否落库（默认开）：每次都提交当前值，与 stream_enabled 同理
       store_reasoning: v.store_reasoning,
-      fallback_provider_id: v.fallback_provider_id ? Number(v.fallback_provider_id) : null,
     };
+    // 显式选空才解绑。若列表尚未载入或读取失败，修改其它参数不会误清原配置。
+    if (fallbackReady) body.fallback_provider_id = v.fallback_provider_id ? Number(v.fallback_provider_id) : null;
     // 编辑时：留空表示"不修改密钥"，所以不把空串塞进去
     if (v.api_key) body.api_key = v.api_key;
     if (v.clear_api_key) body.clear_api_key = true;

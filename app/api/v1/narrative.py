@@ -27,7 +27,7 @@ from collections.abc import AsyncIterator
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header, Query, Request, status
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from fastapi.responses import StreamingResponse
 from loguru import logger
 from sqlalchemy.orm import Session
@@ -40,6 +40,7 @@ from app.core.exceptions import (
     BadRequestError,
     ConflictError,
     MemoryStoreError,
+    NotFoundError,
 )
 from app.db.models import LLMProvider, Message, NarrativeSession
 from app.db.mysql import session_scope
@@ -70,7 +71,7 @@ from app.schemas.narrative import (
     SessionUpdate,
     TranslateSettingsUpdate,
 )
-from app.narrative import engine, memory
+from app.narrative import display, engine, memory
 from app.narrative import anchors as anchors_mod
 from app.narrative import branch as branch_mod
 from app.narrative import state as state_mod
@@ -78,6 +79,9 @@ from app.narrative import summary as summary_mod
 from app.narrative import translate as translate_mod
 from app.narrative import sessions as session_service
 from app.narrative import streaming
+from app.narrative.game import core as game_core
+from app.narrative.game import service as game_service
+from app.narrative.game.rules import Rules as GameRules
 from app.services import plugin_service
 
 router = APIRouter()
@@ -97,6 +101,29 @@ def _reserve(session_id: int, db: DbSession, current_user: CurrentUser, request:
 
 Reservation = Annotated[streaming.RunningGeneration, Depends(_reserve, scope="request")]
 RequestKey = Annotated[str | None, Header(alias="Idempotency-Key", min_length=1, max_length=80)]
+
+
+@router.get("/sessions/{session_id}/game", summary="读取本局玩法和进度")
+def game_view(session_id: int, db: DbSession, current_user: CurrentUser) -> ApiResponse[dict]:
+    row = session_service.get_owned_session(db, current_user.id, session_id)
+    return ApiResponse.ok(game_service.view(row))
+
+
+@router.post("/sessions/{session_id}/game", summary="执行游戏行动或存读档")
+def game_command(session_id: int, payload: game_service.Command, db: DbSession,
+                 current_user: CurrentUser, reservation: Reservation) -> ApiResponse[dict]:
+    row = session_service.get_owned_session(db, current_user.id, session_id)
+    return ApiResponse.ok(game_service.command(db, row, payload))
+
+
+@router.get("/game/schema", summary="角色卡游戏规则 JSON Schema")
+def game_schema(current_user: CurrentUser) -> ApiResponse[dict]:
+    return ApiResponse.ok(GameRules.model_json_schema())
+
+
+@router.post("/game/check", summary="检查草稿的开局和可执行操作，不创建会话")
+def check_game(payload: game_service.Draft, current_user: CurrentUser) -> ApiResponse[dict]:
+    return ApiResponse.ok(game_service.check_opening(payload))
 
 
 # ==================================================================
@@ -250,13 +277,13 @@ def _prompt_preview(db: Session, session) -> PromptInfo:
         state_schema=state_mod.effective_schema(session),
         # ★ 锚点也要出现在预览里，否则"预览没有锚点、实际发了锚点"又是一次不一致
         anchors_block=(
-            "" if session_service.is_pure_chat(session) else anchors_mod.render_block(session)
+            "" if session_service.is_pure_chat(session) else anchors_mod.render_block(session) + game_core.context(session)
         ),
         # ★ 翻译中间件的输出语言要求也要出现在预览里（否则"预览没有、实际发了"）
         translate_hint=translate_mod.prompt_hint(translate_mod.load_settings(session)),
         # ★ 插件同理：正则替换 / 提示词注入只作用于"发给模型的内容"，
         #   预览必须看到同样的结果，否则用户会以为插件没生效（或反过来）。
-        plugins=plugin_service.load_enabled(db, session.user_id),
+        plugins=plugin_service.load_enabled(db, session.user_id, kinds=plugin_service.PROMPT_KINDS),
         pure_chat=session_service.is_pure_chat(session),
     )
     info = PromptInfo.model_validate(built.prompt.to_dict())
@@ -318,10 +345,13 @@ def search_messages(
     session_id: int, payload: MessageSearch, db: DbSession, current_user: CurrentUser
 ) -> ApiResponse[dict]:
     """按消息从新到旧返回片段，不检索译文、思考过程、系统消息和附件。"""
-    session_service.get_owned_session(db, current_user.id, session_id)
+    session_service.get_owned_session(db, current_user.id, session_id, display_only=True)
     # SQLite 和 MySQL 的 instr 都按字符返回 1 起算的位置，% 和 _ 没有特殊含义。
     position = func.instr(Message.content, payload.query)
-    stmt = select(Message.id, Message.role, Message.content, position).where(
+    # 只传回命中位置附近的文字，额外保留右侧一个字符判定是否还有下文。
+    start = case((position > 56, position - 56), else_=1)
+    snippet = func.substr(Message.content, start, position - start + len(payload.query) + 73)
+    stmt = select(Message.id, Message.role, snippet, position).where(
         Message.session_id == session_id,
         Message.role.in_(("user", "assistant")),
         position > 0,
@@ -332,27 +362,43 @@ def search_messages(
     rows = db.execute(stmt.order_by(Message.id.desc()).limit(limit + 1)).all()
     items = []
     for mid, role, content, found in rows[:limit]:
-        start = found - 1
-        end = start + len(payload.query)
+        offset = min(56, found - 1)
+        end = offset + len(payload.query)
         items.append({
             "id": mid,
             "role": role,
-            "left": ("…" if start > 56 else "") + content[max(0, start - 56):start],
-            "match": content[start:end],
+            "left": ("…" if found > 57 else "") + content[:offset],
+            "match": content[offset:end],
             "right": content[end:end + 72] + ("…" if len(content) > end + 72 else ""),
         })
     return ApiResponse.ok({"items": items, "has_more": len(rows) > limit})
 
 
+@router.get("/sessions/{session_id}/messages/{message_id}/context", summary="查看命中消息及其前后文")
+def message_context(
+    session_id: int, message_id: int, db: DbSession, current_user: CurrentUser
+) -> ApiResponse[dict]:
+    session_service.get_owned_session(db, current_user.id, session_id, display_only=True)
+    m = Message
+    base = select(m.id, m.role, m.content).where(
+        m.session_id == session_id, m.role.in_(("assistant", "user"))
+    )
+    # 两个有界索引扫描。已删除、系统消息和其它会话的编号均不返回相邻内容。
+    before = db.execute(base.where(m.id <= message_id).order_by(m.id.desc()).limit(3)).all()
+    if not before or before[0].id != message_id:
+        raise NotFoundError("消息不存在或已变更，请重新查找。")
+    after = db.execute(base.where(m.id > message_id).order_by(m.id).limit(2)).all()
+    return ApiResponse.ok({"items": [dict(row._mapping) for row in [*reversed(before), *after]]})
+
+
 @router.get("/sessions/{session_id}/messages", summary="从指定消息向前翻页")
 def earlier_messages(
     session_id: int, db: DbSession, current_user: CurrentUser,
-    before_id: int = Query(gt=0), limit: int = Query(default=40, ge=1, le=200),
+    before_id: int = Query(gt=0, le=2**63 - 1), limit: int = Query(default=40, ge=1, le=200),
 ) -> ApiResponse[dict]:
-    session_service.get_owned_session(db, current_user.id, session_id)
+    session_service.get_owned_session(db, current_user.id, session_id, display_only=True)
     rows = list(db.scalars(
-        select(Message).where(Message.session_id == session_id, Message.id < before_id)
-        .order_by(Message.id.desc()).limit(limit + 1)
+        session_service.reading_query(session_id).where(Message.id < before_id).limit(limit + 1)
     ))
     return ApiResponse.ok({
         "items": [session_service.serialize_message(m) for m in reversed(rows[:limit])],
@@ -551,8 +597,7 @@ def clear_memories(
 # ==================================================================
 def _translate_panel(db, session) -> dict:
     """「翻译」面板要的全部信息（设置 / 可选项 / 已译条数 / 花掉的 token）。"""
-    messages = engine.load_history(db, session.id)
-    state = session_service.translate_state(db, session, messages)
+    state = session_service.translate_state(db, session, None)
     state["session_provider_id"] = session.llm_provider_id
     return state
 
@@ -560,35 +605,22 @@ def _translate_panel(db, session) -> dict:
 # ==================================================================
 #  记忆总结（「记忆管理面板」）
 # ==================================================================
-def _summary_panel(db, session) -> dict:
-    """面板要的全部信息（设置 / 正文 / 覆盖 / 提醒 / 历史 / 可选项）。"""
-    messages = engine.load_history(db, session.id)
+def _summary_panel(db, session, messages=None) -> dict:
+    """与本轮总结共享历史，面板的模型选项只读取展示字段。"""
+    if messages is None:
+        messages = engine.load_history(db, session.id)
     state = summary_mod.snapshot(session, messages)
-    # 总结模型的可选项：用户自己的模型配置（+ "跟随会话模型"）
-    providers = [
-        {"id": row.id, "name": row.name, "model_name": row.model_name}
-        for row in db.scalars(
-            select_providers(session.user_id)
-        )
-    ]
-    state["providers"] = providers
+    p = LLMProvider
+    choices = (
+        select(p.id, p.name, p.model_name)
+        .where(p.user_id == session.user_id, p.is_active.is_(True))
+        .order_by(p.id)
+    )
+    state["providers"] = [dict(row) for row in db.execute(choices).mappings()]
     state["session_provider_id"] = session.llm_provider_id
     # ★ 记忆锚点（用户手写的硬设定）：面板上显示 0/5 条 · 0/2000 字
     state["anchors"] = anchors_mod.state(session)
     return state
-
-
-def select_providers(user_id: int):
-    """该用户启用中的模型配置（给面板挑"总结用哪个模型"）。"""
-    from sqlalchemy import select as _select
-
-    from app.db.models import LLMProvider
-
-    return (
-        _select(LLMProvider)
-        .where(LLMProvider.user_id == user_id, LLMProvider.is_active.is_(True))
-        .order_by(LLMProvider.id)
-    )
 
 
 @router.get(
@@ -738,90 +770,31 @@ def translate_message(
 
 @router.get(
     "/sessions/{session_id}/regex-view",
-    summary="整条会话的显示层美化（默认美化：一次算一批，只回真的变了的）",
+    summary="按页美化会话，仅返回显示有变化的回复",
     response_model=ApiResponse[dict],
 )
 def regex_view_session(
     session_id: int,
     db: DbSession,
     current_user: CurrentUser,
+    limit: Annotated[int, Query(ge=1, le=200)] = session_service.DEFAULT_MESSAGE_LIMIT,
+    before_id: Annotated[int | None, Query(gt=0, le=2**63 - 1)] = None,
 ) -> ApiResponse[dict]:
-    """把整条会话的 assistant 消息按显示层正则渲染成 HTML（**默认美化**的入口）。
-
-    ==================== 为什么要批量，而不是前端逐条点 ====================
-    用户的原话："如果有美化，应该默认美化，而不是让用户每次都要去点美化按钮
-    （加了美化不就为了看吗）"。
-    逐条请求在长会话里就是几十上百个往返，所以这里一次算完。
-
-    ==================== 为什么只回「真的变了」的消息 ====================
-    实测那份预设：同一条会话里 **4 条 assistant 消息中有 3 条替换数为 0**
-    （它们没有协议标签，美化前后逐字节相同）。真正膨胀的只有 1 条
-    （1,669 → 31,978 字符，其中 17,051 是各脚本内联的固定 `<style>` 模板）。
-    所以这里**逐条比对**，只把 `html != raw` 的放进响应 ——
-    没有标签的消息一条都不会白白传一遍。
-    即便如此，大会话仍可能到 MB 量级，所以：
-      · 只算 assistant（user 消息没有可美化的卡片）；
-      · 有 `limit` 上限（默认与消息列表一致，最大 1000）；
-      · 前端拿到后**不落库**，随时能切回原文。
-
-    ★ 与单条接口共用同一套实现（`regex_display_html`），两者结果必然一致。
-    """
-    from app.narrative import sessions as sessions_mod
-
-    session = session_service.get_owned_session(db, current_user.id, session_id)
-    rows, total, truncated = sessions_mod.get_messages(db, session.id)
-    # 深度基准：与装配层/单条接口口径一致（最后一条 = 0）
-    indexed = [(row, sessions_mod.depth_of_message(db, session, row)) for row in rows]
-
-    state = sessions_mod.regex_view_state(db, session)
-    items: list[dict] = []
-    changed = 0
-    failed: list[str] = []
-    for row, depth in indexed:
-        if str(getattr(row, "role", "")) != "assistant":
-            continue
-        html, reasoning_html, note = sessions_mod.regex_display_html(
-            db, session, row, depth=depth
-        )
-        raw = str(getattr(row, "content", "") or "")
-        raw_reasoning = str(getattr(row, "reasoning", "") or "")
-        # ★ 只有"美化结果与原文不同"才值得发过去；否则前端保持原样渲染即可。
-        if not html or html == raw:
-            continue
-        changed += 1
-        items.append(
-            {
-                "message_id": row.id,
-                "html": html,
-                "raw": raw,
-                "reasoning_html": reasoning_html,
-                "raw_reasoning": raw_reasoning,
-                "note": note,
-            }
-        )
-        if "没能执行" in note:
-            failed.append(note)
-
+    """默认取最近 200 条。传 before_id 时美化更早一页，深度仍按完整历史计算。"""
+    session = session_service.get_owned_session(db, current_user.id, session_id, display_only=True)
+    page = display.page(db, session, limit=limit, before_id=before_id)
+    changed = page["changed"]
+    failed = sum("没能执行" in item["note"] for item in page["items"])
     message = (
-        f"已美化 {changed} 条消息（其余 {len(rows) - changed} 条没有可美化的内容，保持原样）"
-        if changed
-        else "这条会话暂时没有需要美化的消息"
+        f"已美化 {changed} 条消息（其余 {page['scanned'] - changed} 条没有可美化的内容，保持原样）"
+        if changed else "这条会话暂时没有需要美化的消息"
     )
     if failed:
-        message += f"；有 {len(failed)} 条消息的部分正则没能执行"
-    if truncated:
-        message += f"；只处理了最近 {len(rows)} / {total} 条消息"
-    return ApiResponse.ok(
-        {
-            "items": items,
-            "changed": changed,
-            "scanned": len(rows),
-            "total": total,
-            "truncated": truncated,
-            "state": state,
-        },
-        message=message,
-    )
+        message += f"；有 {failed} 条消息的部分正则没能执行"
+    if page["truncated"]:
+        which = "本页" if before_id is not None else "最近"
+        message += f"；只处理了{which} {page['scanned']} / {page['total']} 条消息"
+    return ApiResponse.ok(page, message=message)
 
 
 @router.get(
@@ -835,31 +808,11 @@ def regex_view_message(
     db: DbSession,
     current_user: CurrentUser,
 ) -> ApiResponse[dict]:
-    """把一条消息按**生效预设**的显示层正则（`markdownOnly`）渲染成 HTML 卡片。
-
-    ==================== 为什么是独立接口、而不是塞进消息列表 ====================
-    实测那份预设的美化脚本把一条 422 字符的消息撑到 **74,137 字符**
-    （每条脚本内联一大段 `<style>`，膨胀 176 倍）。消息列表最多 200 条，
-    若随列表返回就是 ~14 MB —— 首屏会被拖垮。所以按需渲染。
-
-    ★ 这与酒馆一致：`markdownOnly` 的脚本本来就在**渲染那一刻**跑，不改存的数据。
-    ★ 界面拿到的 html 只用于"看"，**不落库**：数据库里永远是模型原话，
-      所以随时能切回原文，也不会因为改了预设而让历史内容悄悄变化。
-
-    ★ 安全：返回的 HTML 交给前端的 `mountRich` 渲染 —— 它在**无 allow-scripts 的
-      iframe** 里跑，且先过 `sanitizeHtml` 白名单（`<script>`/`<iframe>`/`<svg>`
-      等一律丢弃，属性只留排版类，`href/src` 一个都不留）。
-      所以预设里的 `<script>` 不会执行 —— 这是"绝不执行第三方代码"红线的延续。
-    """
-    from app.narrative import sessions as sessions_mod
-
-    session = session_service.get_owned_session(db, current_user.id, session_id)
-    message = sessions_mod.get_owned_message(db, session, message_id)
-    # 深度：按"这条消息在会话里后面还剩几条"算，与装配层的口径一致
-    depth = sessions_mod.depth_of_message(db, session, message)
-    html, reasoning_html, note = sessions_mod.regex_display_html(
-        db, session, message, depth=depth
-    )
+    """单条渲染与批量共享预设选择和深度口径。界面在无脚本沙箱内显示结果。"""
+    session = session_service.get_owned_session(db, current_user.id, session_id, display_only=True)
+    message = session_service.get_owned_message(db, session, message_id)
+    rules = display.DisplayRules(display.effective_preset(db, session))
+    html, reasoning_html, note = rules.render(message, display.depth_after(db, session.id, message.id))
     return ApiResponse.ok(
         {
             "message_id": message_id,
@@ -904,7 +857,7 @@ def put_memory_anchors(
 @router.post(
     "/sessions/{session_id}/memory-summary/run",
     dependencies=[Depends(_reserve, scope="request")],
-    summary="立即总结（用户手动触发，会消耗一次模型调用）",
+    summary="立即总结（照抄模式本地执行，其余模式可能调用模型）",
     response_model=ApiResponse[dict],
 )
 def run_memory_summary(
@@ -921,12 +874,7 @@ def run_memory_summary(
     if not settings.get("enabled"):
         raise BadRequestError("记忆总结已关闭（先在面板里打开）")
 
-    provider_row = engine.require_provider(db, session)
-    adapter = engine.build_adapter(provider_row)
-    if settings.get("provider_id") and int(settings["provider_id"]) != int(provider_row.id):
-        adapter = engine._build_summary_adapter(db, session, int(settings["provider_id"]), adapter)
-
-    try:
+    with engine.summary_adapter(db, session, settings) as adapter:
         outcome = summary_mod.merge_block(
             session=session,
             adapter=adapter,
@@ -935,11 +883,6 @@ def run_memory_summary(
             settings=settings,
             force=True,
         )
-    finally:
-        try:
-            adapter.close()
-        except Exception:  # noqa: BLE001 - 关闭失败不影响结果
-            pass
 
     if outcome.merged:
         db.commit()
@@ -949,7 +892,7 @@ def run_memory_summary(
         #   后面几次会走到这里 —— 必须明确告诉他"正在总结中"，
         #   而不是静默再跑一遍（那会白花好几份 token，真实发生过）。
         raise ConflictError(summary_mod.BUSY_REASON)
-    panel = _summary_panel(db, session)
+    panel = _summary_panel(db, session, messages)
     return ApiResponse.ok(
         panel,
         message=(
@@ -1122,8 +1065,9 @@ def _model_name_of(db: Session, session: NarrativeSession) -> str | None:
     """
     if session.llm_provider_id is None:
         return None
-    row = db.get(LLMProvider, session.llm_provider_id)
-    return getattr(row, "model_name", None)
+    return db.scalar(select(LLMProvider.model_name).where(
+        LLMProvider.user_id == session.user_id, LLMProvider.id == session.llm_provider_id
+    ))
 
 
 def _sse_stream_response(

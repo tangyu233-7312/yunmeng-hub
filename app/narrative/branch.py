@@ -368,6 +368,9 @@ def fork(
         status="active",
         # ---- 会话级数据：状态 / 状态栏格式 / 总结 / 锚点 / 设置 ----
         state_json=source.state_json,
+        game_rev=source.game_rev,
+        game_rules_json=source.game_rules_json,
+        game_json=source.game_json,
         state_schema_json=source.state_schema_json,
         rolling_summary=source.rolling_summary,
         summarized_until_message_id=source.summarized_until_message_id,

@@ -637,28 +637,3 @@ def apply_to_plan(
             "酒馆正则执行有问题 | 条数={} 首个={}", len(stats.errors), stats.errors[0]
         )
     return stats
-
-
-def apply_to_text(
-    text: str,
-    extensions: Any,
-    *,
-    placement: int,
-    is_markdown: bool = False,
-    is_prompt: bool = False,
-    depth: int | None = None,
-    timeout: float = DEFAULT_TIMEOUT_SECONDS,
-) -> tuple[str, ApplyStats]:
-    """给**单段文本**应用（显示层用：一条消息渲染成 HTML 卡片）。"""
-    scripts = load_scripts(extensions)
-    if not scripts:
-        return text, ApplyStats()
-    return apply_scripts(
-        text,
-        compile_scripts(scripts),
-        placement=placement,
-        is_markdown=is_markdown,
-        is_prompt=is_prompt,
-        depth=depth,
-        timeout=timeout,
-    )

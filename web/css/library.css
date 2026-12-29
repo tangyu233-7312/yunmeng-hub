@@ -1,0 +1,376 @@
+/* 书架与阅读区。账号选择的插件样式仍在 console 层之后生效。 */
+@layer console {
+  :root[data-paper='ink'] {
+    --bg: #151620;
+    --panel: #1c1e2a;
+    --surface: #242636;
+    --surface-2: #181a25;
+    --surface-3: #2a2c3b;
+    --text: #f0ece4;
+    --text-dim: #c5c2c7;
+    --text-faint: #a3a2b0;
+    --brand: #ebbf92;
+    --brand-dark: #ffd7ac;
+    --brand-soft: #373037;
+    --accent: #eabe93;
+    --border: #30313f;
+    --border-strong: #484854;
+    --radius: 8px;
+    --radius-sm: 5px;
+    --ok: #c1c8ee;
+    --ok-soft: #272d43;
+    --ok-text: #d5daf9;
+    --ok-border: #414960;
+    --warn: #eebf91;
+    --button-ink: #231820;
+  }
+  :root[data-paper='ink'] body {
+    background: var(--bg);
+  }
+  :root[data-paper='ink'] .topbar {
+    background: var(--bg);
+    box-shadow: none;
+    border-bottom-color: var(--border);
+  }
+  :root[data-paper='ink'] .brand-text {
+    font:
+      600 21px/1.4 'Songti SC',
+      'SimSun',
+      serif;
+    letter-spacing: 0.08em;
+  }
+  :root[data-paper='ink'] .nav-item {
+    border-radius: 0;
+    letter-spacing: 0.025em;
+  }
+  :root[data-paper='ink'] .nav-item.active {
+    background: none;
+    color: var(--brand);
+    box-shadow: inset 0 -2px var(--brand);
+  }
+  :root[data-paper='ink'] .story-home .story-cover {
+    filter: sepia(0.22) saturate(0.73);
+  }
+  :root[data-paper='ink'] .story-summary h2,
+  :root[data-paper='ink'] .page-head h1,
+  :root[data-paper='ink'] .side-title {
+    font-family: 'Songti SC', 'SimSun', serif;
+    letter-spacing: 0.06em;
+  }
+  :root[data-paper='ink'] .story-home .shortcuts {
+    gap: 8px 20px;
+    flex-wrap: wrap;
+  }
+  :root[data-paper='ink'] .story-home .shortcuts button {
+    border: none;
+    background: none;
+    border-radius: 0;
+    padding-inline: 0;
+    color: var(--text-dim);
+  }
+  :root[data-paper='ink'] .story-home .shortcuts button:hover {
+    color: var(--brand);
+  }
+  :root[data-paper='ink'] #session-list .session-item {
+    border-radius: 4px;
+    background: transparent;
+    box-shadow: none;
+  }
+  :root[data-paper='ink'] #session-list .session-item:is(.active, :hover) {
+    border-color: transparent;
+    background: var(--surface);
+  }
+  :root[data-paper='ink'] #session-list .session-item.active {
+    box-shadow: inset 2px 0 var(--brand);
+  }
+  :root[data-paper='ink'] :is(.si-avatar, .chat-portrait) {
+    --star: #d8c2a9;
+    --orbit-shade: #383341;
+  }
+  :root[data-paper='ink'] #chat-main {
+    background: var(--bg);
+  }
+  :root[data-paper='ink'] #chat-main:not(:has(.story-home))::before {
+    display: none;
+  }
+  :root[data-paper='ink'] .chat-head {
+    background: var(--bg);
+  }
+  :root[data-paper='ink'] #messages .msg.user:not(.failed) .msg-body {
+    background: #282a39;
+    border: 1px solid #383b50;
+    border-radius: 10px 10px 2px 10px;
+  }
+  :root[data-paper='ink'] #messages .msg.assistant:not(.failed) .msg-body {
+    line-height: var(--story-leading);
+    color: var(--text);
+  }
+  :root[data-paper='ink'] #chat-main .composer {
+    border-radius: 9px;
+    background: var(--panel);
+    border: 1px solid var(--border-strong);
+  }
+  :root[data-paper='ink'] #chat-main .composer:focus-within {
+    box-shadow: none;
+    border-color: var(--brand);
+  }
+  :root[data-paper='ink'] .btn:not(.sec, .link, .danger) {
+    background: var(--brand);
+    color: var(--button-ink);
+    border-color: var(--brand);
+  }
+  :root[data-paper='ink'] .btn:not(.sec, .link, .danger):hover {
+    background: var(--brand-dark);
+  }
+  .shelf-kind {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding-inline: 3px;
+    color: var(--text-dim);
+    font-size: 14px;
+    white-space: nowrap;
+  }
+  .shelf-kind input {
+    accent-color: var(--brand);
+    width: 15px;
+    height: 15px;
+    margin: 0;
+  }
+  .library-ledger {
+    border-top: 1px solid var(--border-strong);
+  }
+  .shelf-item {
+    display: grid;
+    grid-template-columns: 60px minmax(0, 1fr) minmax(136px, 17%) auto;
+    gap: clamp(12px, 1.8vw, 26px);
+    align-items: center;
+    border-bottom: 1px solid var(--border);
+    padding: 18px 12px;
+    position: relative;
+  }
+  .shelf-item:hover,
+  .shelf-item:focus-within {
+    background: color-mix(in srgb, var(--panel) 71%, transparent);
+  }
+  .shelf-item:has(details[open]) {
+    z-index: 9;
+  }
+  .shelf-item button,
+  .shelf-actions summary {
+    color: var(--text-dim);
+    font: inherit;
+    background: none;
+    padding: 7px 11px;
+    border: 1px solid transparent;
+    border-radius: 5px;
+    cursor: pointer;
+  }
+  .shelf-cover {
+    display: grid;
+    place-items: center;
+    position: relative;
+    width: 56px;
+    aspect-ratio: 3/4;
+    border-radius: 2px 5px 5px 2px;
+    overflow: hidden;
+    isolation: isolate;
+    background: #464668;
+    color: #f2d5af;
+    box-shadow:
+      inset 1px 0 0 #ffffff38,
+      inset -2px -1px 2px #0002;
+  }
+  .shelf-cover > span {
+    font:
+      600 24px 'Songti SC',
+      'SimSun',
+      serif;
+    padding-left: 5px;
+  }
+  .shelf-cover img {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
+  .shelf-cover:after {
+    content: '';
+    position: absolute;
+    inset: 0 auto 0 4px;
+    width: 3px;
+    border-inline: 1px solid #fdf5d842;
+    background: #140b1529;
+  }
+  .shelf-cover .planet {
+    width: 28px;
+  }
+  .shelf-item[data-tone='dusk'] .shelf-cover,
+  .shelf-item[data-tone='dawn'] .shelf-cover {
+    background: #794e46;
+  }
+  .shelf-item[data-tone='mist'] .shelf-cover,
+  .shelf-item[data-tone='orbit'] .shelf-cover {
+    background: #3c4a63;
+  }
+  .shelf-item[data-tone='nova'] .shelf-cover {
+    background: #66435a;
+  }
+  .shelf-item .shelf-name {
+    font: 600 19px/1.45 var(--book-font);
+    letter-spacing: 0.04em;
+    display: block;
+    max-width: 100%;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    text-align: left;
+    color: var(--text);
+  }
+  .shelf-item button:hover,
+  .shelf-actions summary:hover {
+    color: var(--brand);
+  }
+  .shelf-item :is(.shelf-name, p, .shelf-meta, .shelf-tail small) {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .shelf-item p {
+    margin: 5px 0 0;
+    color: var(--text-dim);
+    font-size: 14px;
+  }
+  .shelf-copy,
+  .shelf-tail {
+    min-width: 0;
+  }
+  .shelf-tail,
+  .shelf-meta {
+    font-size: 13px;
+    color: var(--text-faint);
+    line-height: 1.6;
+  }
+  .shelf-meta {
+    margin-top: 4px;
+  }
+  .shelf-tail span {
+    color: var(--text-dim);
+  }
+  .shelf-tail small {
+    font-size: 12px;
+    display: block;
+  }
+  .shelf-actions {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 14px;
+  }
+  .shelf-actions .shelf-start {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    color: var(--brand);
+    border-color: color-mix(in srgb, var(--brand) 40%, transparent);
+    padding-inline: 15px;
+  }
+  .shelf-actions .shelf-start:hover {
+    background: var(--brand-soft);
+    border-color: var(--brand);
+  }
+  .shelf-actions details {
+    position: relative;
+  }
+  .shelf-actions summary {
+    list-style: none;
+    display: grid;
+    place-items: center;
+    min-height: 38px;
+  }
+  .shelf-actions details > div {
+    position: absolute;
+    right: 0;
+    top: 100%;
+    width: 138px;
+    border: 1px solid var(--border-strong);
+    background: var(--panel);
+    padding: 6px;
+    box-shadow: var(--shadow-lg);
+    border-radius: 7px;
+  }
+  .shelf-item:nth-last-child(-n + 2):not(:first-child) details > div {
+    bottom: 100%;
+    top: auto;
+  }
+  .shelf-actions details button {
+    display: block;
+    width: 100%;
+    text-align: left;
+  }
+  .shelf-actions details button:hover {
+    background: var(--surface-3);
+  }
+  .shelf-actions details button[data-act='del'] {
+    color: var(--danger);
+  }
+  .read-group > div {
+    flex-wrap: wrap;
+  }
+  .draft-game {
+    margin: 14px 0;
+    padding: 12px 15px;
+    border-left: 2px solid var(--brand);
+    line-height: 1.8;
+    background: var(--surface-2);
+    font-size: 14px;
+    overflow-wrap: anywhere;
+  }
+  .draft-game select {
+    max-width: 100%;
+    margin: 8px 0;
+  }
+  @media (max-width: 870px) {
+    .shelf-item {
+      grid-template-columns: 52px minmax(0, 1fr) auto;
+      padding: 15px 6px;
+      gap: 14px;
+    }
+    .shelf-tail {
+      display: none;
+    }
+    .shelf-cover {
+      width: 48px;
+    }
+  }
+  @media (max-width: 610px) {
+    .shelf-item {
+      grid-template-columns: 47px minmax(0, 1fr);
+      gap: 8px 13px;
+    }
+    .shelf-item .shelf-name {
+      font-size: 17px;
+    }
+    .shelf-actions {
+      grid-column: 2;
+      justify-content: flex-end;
+    }
+    .shelf-actions .shelf-start {
+      margin-right: auto;
+    }
+    .shelf-kind {
+      min-height: 36px;
+    }
+    .shelf-actions button,
+    .shelf-actions summary {
+      padding: 8px 9px;
+    }
+    .shelf-meta {
+      font-size: 12px;
+    }
+    .shelf-item p {
+      font-size: 13px;
+    }
+  }
+}

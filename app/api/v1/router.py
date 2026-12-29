@@ -32,6 +32,7 @@ from app.api.v1 import (
     providers,
     storage,
     system,
+    workspace,
     world_books,
 )
 
@@ -49,6 +50,7 @@ api_router.include_router(system.router, prefix="/system", tags=["系统诊断"]
 
 # ---------------- 用户认证（无需登录）----------------
 api_router.include_router(auth.router, prefix="/auth", tags=["用户认证"])
+api_router.include_router(workspace.router, prefix="/workspace", tags=["工作台"])
 
 # ---------------- 模型配置（需登录）----------------
 api_router.include_router(providers.router, prefix="/providers", tags=["模型配置"])

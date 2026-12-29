@@ -12,6 +12,9 @@
   <link rel="apple-touch-icon" href="/console/img/logo-256.png?v=__WEB_VERSION__" />
   <link rel="stylesheet" href="/console/css/styles.css?v=__WEB_VERSION__" />
   <link rel="stylesheet" href="/console/css/edition.css?v=__WEB_VERSION__" />
+  <link rel="stylesheet" href="/console/css/library.css?v=__WEB_VERSION__" />
+  <link rel="stylesheet" href="/console/css/workspace.css?v=__WEB_VERSION__" />
+  <link rel="stylesheet" href="/console/css/game.css?v=__WEB_VERSION__" />
 
   <!--
     ==================== 导入映射（必须放在所有 module 之前）====================
@@ -45,6 +48,10 @@
         "hne/cards": "/console/js/views/cards.js?v=__WEB_VERSION__",
         "hne/books": "/console/js/views/books.js?v=__WEB_VERSION__",
         "hne/chat": "/console/js/views/chat.js?v=__WEB_VERSION__",
+        "hne/workspace": "/console/js/workspace.js?v=__WEB_VERSION__",
+        "hne/game": "/console/js/game.js?v=__WEB_VERSION__",
+        "hne/game-art": "/console/js/game-art.js?v=__WEB_VERSION__",
+        "hne/game-world": "/console/js/game-world.js?v=__WEB_VERSION__",
         "hne/plugins": "/console/js/views/plugins.js?v=__WEB_VERSION__",
         "hne/providers": "/console/js/views/providers.js?v=__WEB_VERSION__",
         "hne/presets": "/console/js/views/presets.js?v=__WEB_VERSION__",
@@ -94,6 +101,7 @@
     </nav>
 
     <div class="topbar-right">
+      <button class="ghost-btn" id="btn-find" title="全局查找与常用项目 (Ctrl+Shift+F)" aria-keyshortcuts="Control+Shift+F Meta+Shift+F">全局查找</button>
       <button class="ghost-btn" id="btn-reading" title="外观与阅读">外观与阅读</button>
       <button class="ghost-btn" id="btn-reqlog" title="查看每一次 API 调用">请求日志</button>
       <button class="ghost-btn" id="btn-about" title="版本 / 存储方式 / 目录 / 开源地址">关于</button>

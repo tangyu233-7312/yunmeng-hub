@@ -30,7 +30,7 @@ from urllib.parse import parse_qsl, urlsplit, urlunsplit
 import httpx
 from loguru import logger
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer, load_only
 
 from app.core.exceptions import BadRequestError, ConfigurationError, NotFoundError
 from app.core.security import get_api_key_cipher, mask_api_key
@@ -866,21 +866,27 @@ def list_plugins(db: Session, user_id: int) -> list[Plugin]:
     return list(
         db.scalars(
             select(Plugin)
+            .options(defer(Plugin.raw_manifest))
             .where(Plugin.user_id == user_id)
             .order_by(Plugin.priority.asc(), Plugin.id.asc())
         )
     )
 
 
-def load_enabled(db: Session, user_id: int) -> list[Plugin]:
+PROMPT_KINDS = ("prompt", "regex", "dice", "imagegen")
+
+
+def load_enabled(db: Session, user_id: int, *, kinds: tuple[str, ...] = ()) -> list[Plugin]:
     """给提示词装配用：只取启用中的插件（**不建默认插件**，避免读路径写库）。"""
-    return list(
-        db.scalars(
-            select(Plugin)
-            .where(Plugin.user_id == user_id, Plugin.enabled.is_(True))
-            .order_by(Plugin.priority.asc(), Plugin.id.asc())
-        )
+    stmt = (
+        select(Plugin)
+        .options(load_only(Plugin.id, Plugin.name, Plugin.kind, Plugin.enabled, Plugin.priority, Plugin.config))
+        .where(Plugin.user_id == user_id, Plugin.enabled.is_(True))
+        .order_by(Plugin.priority.asc(), Plugin.id.asc())
     )
+    if kinds:
+        stmt = stmt.where(Plugin.kind.in_(kinds))
+    return list(db.scalars(stmt))
 
 
 def get_owned(db: Session, user_id: int, plugin_id: int) -> Plugin:
@@ -1007,6 +1013,7 @@ def theme_choices(db: Session, user_id: int, activate: int | None = None) -> lis
     """仅显式切换时互斥整套配色。独立字号等补丁仍按原优先级叠加。"""
     stmt = (
         select(Plugin)
+        .options(load_only(Plugin.id, Plugin.name, Plugin.enabled, Plugin.config))
         .where(Plugin.user_id == user_id, Plugin.kind == "css")
         .order_by(Plugin.priority, Plugin.id)
     )
@@ -1040,9 +1047,7 @@ def theme_choices(db: Session, user_id: int, activate: int | None = None) -> lis
 def theme_css(db: Session, user_id: int) -> str:
     """把所有启用中的 CSS 插件拼成一段样式（界面直接塞进 <style>）。"""
     chunks: list[str] = []
-    for row in load_enabled(db, user_id):
-        if row.kind != "css":
-            continue
+    for row in load_enabled(db, user_id, kinds=("css",)):
         config = row.config if isinstance(row.config, dict) else {}
         css = sanitize_css(str(config.get("css") or ""))
         if css:
@@ -1114,7 +1119,7 @@ def security_note() -> str:
     return _SECURITY_NOTE
 
 
-def catalog_for(db: Session, user_id: int) -> list[dict[str, Any]]:
+def catalog_for(db: Session, user_id: int, *, installed: list[Plugin] | None = None) -> list[dict[str, Any]]:
     """内置示例目录（带上"这个用户是不是已经添加过 / 是否需要更新"的标记）。
 
     ★ 为什么需要 `update_available`：插件内容在**添加时就被拷进数据库**了，
@@ -1122,7 +1127,9 @@ def catalog_for(db: Session, user_id: int) -> list[dict[str, Any]]:
       —— 用户看到的还是他当初添加的那份。以前只能让他删掉重加（还得自己发现这件事）。
       现在目录接口会如实告诉他"这条有更新"，界面给一个「更新」按钮。
     """
-    rows = {row.name: row for row in list_plugins(db, user_id)}
+    if installed is None:
+        installed = list_plugins(db, user_id)
+    rows = {row.name: row for row in installed}
     items: list[dict[str, Any]] = []
     for spec in PLUGIN_CATALOG:
         row = rows.get(spec["name"])

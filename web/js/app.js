@@ -14,35 +14,48 @@ import { $, $$, esc, modal, mount, toastErr, toastOk } from 'hne/ui';
 import { icon, loadReading, readingDialog } from 'hne/folio';
 // ★ 诊断收集要在**最早的时机**挂上：它监听所有请求，晚一步就漏掉启动期的失败。
 import { initDiagnostics } from 'hne/diagnostics';
-import { showAbout } from 'hne/about';
 import { renderAuth } from 'hne/auth';
-import { renderCards } from 'hne/cards';
-import { renderBooks } from 'hne/books';
-import { openCreateDialog, renderChat } from 'hne/chat';
-import { renderProviders } from 'hne/providers';
-import { applyPluginTheme, bindThemes, renderPlugins } from 'hne/plugins';
-import { renderPresets } from 'hne/presets';
-import { renderStorage } from 'hne/storage';
+import { openFinder } from 'hne/workspace';
 
 const view = document.getElementById('view');
 
+// 切换页面后，尚在下载的模块没有权利再挂载旧页面。模块 URL 由 import map 统一加版本。
+function lazy(load, name) {
+  return async (root, ctx) => {
+    const module = await load();
+    if (!ctx.signal.aborted) return module[name](root, ctx);
+  };
+}
+
 const ROUTES = {
-  providers: { title: '模型配置', render: renderProviders },
-  // 提示词预设：规范"模型怎么工作"（规则 / 破甲 / 采样参数），
-  // 与角色卡（角色是谁）、世界书（世界有什么）三者正交，所以单独一页。
-  presets: { title: '提示词预设', render: renderPresets },
-  // 「我的卡库 / 公共卡库 / 全部可见」三种范围是**同一个页面内的切换**，
-  // 不再各占一个顶部导航项 —— 那样既重复又让人以为要去两个地方。
-  cards: { title: '角色卡', render: (root, ctx) => renderCards(root, { scope: 'mine', ...ctx }) },
-  books: { title: '世界书', render: renderBooks },
-  // 插件：声明式小扩展（改提示词 / 换控制台样式），安装来源只允许 GitHub。
-  plugins: { title: '插件', render: renderPlugins },
-  // 叙事会话（对话界面）。renderChat 支持 ctx.sessionId，方便从别处跳进某个会话。
-  chat: { title: '叙事会话', render: (root, ctx) => renderChat(root, { ...ctx }) },
-  // ★ 存储设置：浏览器端也能换数据库（此前只能自己找 .env 改）。
-  //   ★ 注意它**不能自己重启后端** —— 保存后要用户手动重启，页面里已写明。
-  storage: { title: '存储设置', render: renderStorage },
+  providers: { title: '模型配置', render: lazy(() => import('hne/providers'), 'renderProviders') },
+  presets: { title: '提示词预设', render: lazy(() => import('hne/presets'), 'renderPresets') },
+  cards: { title: '角色卡', render: lazy(() => import('hne/cards'), 'renderCards') },
+  books: { title: '世界书', render: lazy(() => import('hne/books'), 'renderBooks') },
+  plugins: { title: '插件', render: lazy(() => import('hne/plugins'), 'renderPlugins') },
+  chat: { title: '叙事会话', render: lazy(() => import('hne/chat'), 'renderChat') },
+  storage: { title: '存储设置', render: lazy(() => import('hne/storage'), 'renderStorage') },
 };
+
+async function chooseItem(row) {
+  if (!session.isLoggedIn || !row) return;
+  const cmd = row.command;
+  if (['reading', 'reqlog', 'about'].includes(cmd)) return $('#btn-' + cmd).click();
+  if (cmd === 'home') return navigate('chat', { home: true });
+  if (cmd === 'story' || cmd === 'pure') {
+    if (currentRoute !== 'chat' || !$('#btn-new-session')) await navigate('chat', { home: true });
+    return $(cmd === 'story' ? '#btn-new-session' : '#btn-pure-chat')?.click();
+  }
+  if (cmd && Object.hasOwn(ROUTES, cmd)) return navigate(cmd);
+  if (row.area === 'chat') return navigate('chat', { sessionId: row.id, archived: row.archived });
+  if (Object.hasOwn(ROUTES, row.area)) return navigate(row.area, { itemId: row.id });
+}
+
+function findItems() {
+  drawer();
+  if (!$('#reqlog').hidden) $('#reqlog-close').click();
+  openFinder(chooseItem);
+}
 
 // ★ 默认落在「叙事会话」页：页面的价值最终体现在这里（顶栏也把它排在第一位）。
 //   以前默认是角色卡页，进来先看到一堆卡片，与顶栏的顺序观感不一致。
@@ -95,17 +108,34 @@ function bindChrome() {
   for (const btn of $$('#nav .nav-item')) {
     btn.insertAdjacentHTML('afterbegin', icon(btn.dataset.route, 22));
   }
-  for (const [key, symbol] of Object.entries({ reading: 'palette', reqlog: 'log', about: 'about', logout: 'logout' })) {
+  for (const [key, symbol] of Object.entries({ find: 'search', reading: 'palette', reqlog: 'log', about: 'about', logout: 'logout' })) {
     const btn = $('#btn-' + key);
     const label = btn.textContent;
     btn.setAttribute('aria-label', label);
     btn.title ||= label;
     btn.innerHTML = icon(symbol, 19) + `<span>${label}</span>`;
   }
-  $('#btn-reading').addEventListener('click', () => readingDialog(modal, bindThemes));
+  $('#btn-reading').addEventListener('click', () => readingDialog(modal, async (host, signal) => {
+    try {
+      const plugin = await import('hne/plugins');
+      if (signal.aborted) return;
+      if (!$('#hne-plugin-theme')) plugin.applyPluginTheme();
+      await plugin.bindThemes(host, signal);
+    } catch {
+      if (!signal.aborted) host.textContent = '插件配色暂时不可用。';
+    }
+  }));
+  $('#btn-find').addEventListener('click', findItems);
+  window.yunmeng?.onFind?.(() => { if (session.isLoggedIn) findItems(); });
+  window.addEventListener('hne-open-item', e => chooseItem(e.detail));
   $('.topbar-right').addEventListener('click', () => drawer(), true);
   document.addEventListener('keydown', async e => {
-    if (e.defaultPrevented || e.isComposing || $('#modal-root .modal-mask') || !session.isLoggedIn) return;
+    if (e.defaultPrevented || e.isComposing || $('#modal-root .modal-mask, dialog[open]') || !session.isLoggedIn) return;
+    if ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && e.key.toLowerCase() === 'f') {
+      e.preventDefault();
+      findItems();
+      return;
+    }
     if (e.key === 'Escape') {
       if (document.body.dataset.drawer) {
         (document.body.dataset.drawer === 'rail' ? hamburger : sessions).focus();
@@ -124,14 +154,20 @@ function bindChrome() {
     }
   });
   view.addEventListener('click', async e => {
+    if (e.target.closest('[data-find-all]')) return findItems();
     const start = e.target.closest('button[data-start-card]');
     if (start) {
       start.disabled = true;
+      const signal = routeAbort.signal;
       try {
-        await openCreateDialog(view, routeAbort.signal, {
+        const { openCreateDialog } = await import('hne/chat');
+        if (signal.aborted) return;
+        await openCreateDialog(view, signal, {
           cardId: Number(start.dataset.startCard),
           onCreated: sessionId => navigate('chat', { sessionId }),
         });
+      } catch (err) {
+        if (!signal.aborted) toastErr(err.message || '无法打开会话');
       } finally {
         start.disabled = false;
       }
@@ -194,8 +230,9 @@ function navigate(route, options = {}) {
   window.scrollTo(0, 0);
   highlightNav();
 
+  mount(view, `<div class="empty" role="status">正在载入${ROUTES[route].title}…</div>`);
   return ROUTES[route]
-    .render(view, { ...options, signal })
+    .render(view, { scope: 'mine', ...options, signal })
     .catch((err) => {
       if (signal.aborted) return; // 已经切走了，忽略旧页面的报错
       mount(
@@ -235,35 +272,36 @@ function initRequestLog() {
   $('#btn-reqlog').addEventListener('click', () => setOpen(panel.hidden));
   $('#reqlog-close').addEventListener('click', () => setOpen(false));
   // ★ 「关于」：版本 / 存储方式 / 目录 / 开源地址 / 复制诊断信息（见 js/about.js）
-  $('#btn-about').addEventListener('click', showAbout);
+  $('#btn-about').addEventListener('click', async () => {
+    try {
+      const { showAbout } = await import('hne/about');
+      if (session.isLoggedIn && !$('#modal-root .modal-mask')) showAbout();
+    } catch { toastErr('关于页面暂时不可用'); }
+  });
   $('#reqlog-clear').addEventListener('click', () => {
     logEntries.length = 0;
     renderLog();
   });
 
+  function logRow(e) {
+    const st = e.status || 0;
+    const cls = st >= 500 || st === 0 ? 'rl-st-5' : st >= 400 ? 'rl-st-4' : 'rl-st-2';
+    return `<div class="rl" data-i="${e.index}">
+      <div class="rl-line">
+        <span class="rl-method">${esc(e.method)}</span>
+        <span class="rl-path" title="${esc(e.url)}">${esc(e.url)}</span>
+        <span class="rl-status ${cls}">${st || 'ERR'}</span>
+        <span class="rl-dur">${e.durationMs}ms</span>
+      </div>
+      <div class="rl-body hidden" data-body="${e.index}"></div>
+    </div>`;
+  }
+
+  let sequence = 0;
   function renderLog() {
     countEl.textContent = logEntries.length ? `${logEntries.length} 条` : '暂无';
-    if (!logEntries.length) {
-      list.innerHTML = `<div class="rl" style="cursor:default;color:#7c8899">
-        还没有请求。在界面上点任何东西，这里就会记录下来。</div>`;
-      return;
-    }
-    list.innerHTML = logEntries
-      .map((e, i) => {
-        const st = e.status || 0;
-        const cls = st >= 500 || st === 0 ? 'rl-st-5' : st >= 400 ? 'rl-st-4' : 'rl-st-2';
-        return `
-        <div class="rl" data-i="${i}">
-          <div class="rl-line">
-            <span class="rl-method">${esc(e.method)}</span>
-            <span class="rl-path" title="${esc(e.url)}">${esc(e.url)}</span>
-            <span class="rl-status ${cls}">${st || 'ERR'}</span>
-            <span class="rl-dur">${e.durationMs}ms</span>
-          </div>
-          <div class="rl-body hidden" data-body="${i}"></div>
-        </div>`;
-      })
-      .join('');
+    list.innerHTML = logEntries.length ? logEntries.map(logRow).join('')
+      : '<div class="rl faint">还没有请求。操作后可在这里查看。</div>';
   }
 
   list.addEventListener('click', (e) => {
@@ -274,7 +312,8 @@ function initRequestLog() {
     if (!bodyEl) return;
 
     if (bodyEl.classList.contains('hidden')) {
-      const entry = logEntries[Number(i)];
+      const entry = logEntries.find(item => item.index === Number(i));
+      if (!entry) return;
       bodyEl.innerHTML = `
         ${entry.requestId ? `<div><b>request_id</b> ${esc(entry.requestId)}</div>` : ''}
         ${entry.error ? `<div style="color:#ef6d5a"><b>网络错误</b> ${esc(entry.error)}</div>` : ''}
@@ -293,12 +332,15 @@ function initRequestLog() {
     routeAbort?.abort();
   });
   onRequestLogged((entry) => {
-    logEntries.unshift(entry);
+    const item = { ...entry, index: ++sequence };
+    logEntries.unshift(item);
     if (logEntries.length > MAX_LOG) logEntries.length = MAX_LOG;
-    if (!panel.hidden) renderLog();
-    else {
-      // 面板关着时也更新计数，让用户知道有请求发生
-      countEl.textContent = `${logEntries.length} 条`;
+    countEl.textContent = `${logEntries.length} 条`;
+    if (!panel.hidden) {
+      // 保留展开行与滚动位置，新增请求只渲染一行。
+      if (logEntries.length === 1) list.replaceChildren();
+      list.insertAdjacentHTML('afterbegin', logRow(item));
+      if (list.childElementCount > MAX_LOG) list.lastElementChild.remove();
     }
   });
 
@@ -343,7 +385,9 @@ async function start() {
   highlightNav();
   // ★ 启用中的 CSS 主题插件在这里生效（取一次拼好的样式，注入 <style>）。
   //   不 await：主题是锦上添花，失败了不能挡住主界面（applyPluginTheme 自己吞异常）。
-  applyPluginTheme();
+  if (document.documentElement.dataset.paper === 'plugin') {
+    import('hne/plugins').then(mod => mod.applyPluginTheme()).catch(() => toastErr('插件配色未能载入'));
+  }
   navigate(currentRoute);
 }
 

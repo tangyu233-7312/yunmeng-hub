@@ -26,7 +26,7 @@ from tests.test_narrative import (
 )
 from app.main import create_app
 from app.db.mysql import session_scope
-from app.db.models import CharacterCard, Message, NarrativeSession
+from app.db.models import CharacterCard, Message, NarrativeSession, PromptPreset
 
 
 @pytest.mark.acceptance
@@ -167,6 +167,7 @@ def test_chat_browser(monkeypatch, tmp_path):
                     )
 
                 wait("!!document.querySelector('#form-login')")
+                assert not js("performance.getEntriesByType('resource').some(e=>/views\\/(cards|chat|books|presets|providers|storage)\\.js/.test(e.name))")
                 js(
                     "(()=>{let f=document.querySelector('#form-login');f.elements['username'].value='"
                     + username
@@ -178,6 +179,24 @@ def test_chat_browser(monkeypatch, tmp_path):
                 wait("!!document.querySelector('.session-item')")
                 assert js("document.querySelectorAll('.session-item').length") == 50
                 assert js("document.querySelector('#session-list').innerText.includes('刚刚')")
+                # 快找只存资源编号。固定、跳转和旧的会话搜索可以共存。
+                assert not js("performance.getEntriesByType('resource').some(e=>e.name.includes('/js/game.js?'))")
+                click("#btn-find")
+                wait("document.activeElement.matches('.lookup-input input')")
+                js("let q=document.querySelector('.lookup-input input');q.value='故事1';q.dispatchEvent(new Event('input'))")
+                wait("document.querySelector('.lookup-go strong')?.textContent==='故事1'")
+                click(".finder [data-pin]")
+                wait("document.querySelector('.home-pins span')?.textContent==='故事1'")
+                click(".finder .x-btn")
+                click(".home-pins button")
+                title(1)
+                click("#btn-home")
+                wait("!!document.querySelector('.home-pins button')")
+                click("#btn-reading")
+                click('.modal [name=preview][value=hide]')
+                wait("getComputedStyle(document.querySelector('.si-preview')).display==='none'")
+                click('.modal [name=preview][value=show]')
+                click(".modal .x-btn")
                 click("#chat-main [data-act=resume]")
                 title(51)
                 click("[data-more-sessions]")
@@ -207,6 +226,8 @@ def test_chat_browser(monkeypatch, tmp_path):
                 wait("!!document.querySelector('.find-hit')")
                 click(".find-hit")
                 wait("document.querySelector('.found-msg[data-current]')?.innerText.includes('早期消息_00')")
+                assert js("document.querySelector('.found-msg mark').textContent==='早期消息_00'")
+                assert js("document.querySelector('.modal-mask:last-child .modal-body').innerText.includes('早期消息_02')")
                 click(".modal-mask:last-child .modal-foot [data-close]")
                 assert js("!!document.querySelector('.find-hit')")
                 click(".modal-foot [data-close]")
@@ -283,6 +304,11 @@ def test_chat_browser(monkeypatch, tmp_path):
                 ]
                 click('#nav [data-route="providers"]')
                 wait("!!document.querySelector('#view [data-act=edit]')")
+                js("""(()=>{const search=document.querySelector('.catalog-tools input');
+                    search.value='必不匹配';search.dispatchEvent(new Event('input',{bubbles:true}))})()""")
+                assert js("document.querySelector('[data-view=providers]').closest('.panel').hidden")
+                js("""(()=>{const search=document.querySelector('.catalog-tools input');
+                    search.value='';search.dispatchEvent(new Event('input',{bubbles:true}))})()""")
                 click("#view [data-act=edit]")
                 wait("!!document.querySelector('.modal-mask [name=api_key]')")
                 js(
@@ -300,6 +326,12 @@ def test_chat_browser(monkeypatch, tmp_path):
                 assert not js(
                     "document.querySelector('#reqlog-list').innerText.includes('ui-fake-marker-004')"
                 )
+                js("window.openLogRow=document.querySelector('#reqlog-list .rl-body:not(.hidden)')")
+                click("#btn-find")
+                click(".finder [data-area=cards]")
+                wait("!!document.querySelector('.finder [data-pin]')")
+                assert js("window.openLogRow.isConnected && !window.openLogRow.classList.contains('hidden')")
+                click(".finder .x-btn")
 
                 click("#reqlog-close")
 
@@ -328,6 +360,14 @@ def test_chat_browser(monkeypatch, tmp_path):
 
                 # 窄屏从其他页面定位会话，回到阅读后仍能操作输入区。
                 resize(390, 844)
+                key("F", "KeyF", 70, 10)
+                in_reach(".lookup-input input")
+                click('.finder [data-area="providers"]')
+                wait("!!document.querySelector('.lookup-row [data-pin]')")
+                assert js("document.querySelector('.finder').scrollWidth <= innerWidth")
+                key("Enter", "Enter", 13)
+                wait("!!document.querySelector('.modal-mask [name=api_key]')")
+                click(".modal .x-btn")
                 key("k", "KeyK", 75, 2)
                 wait("document.activeElement?.id === 'session-search'")
                 in_reach("#shelf-close")
@@ -411,12 +451,52 @@ def test_chat_browser(monkeypatch, tmp_path):
                 in_reach("#composer-input")
                 assert js("document.querySelector('#chat-sub').innerText.includes('纯聊天')")
 
+                book = http.post("/api/v1/world-books", headers=u["headers"], json={
+                    "name": "北线航路志",
+                    "entries": [
+                        {"keys": [f"航标{i}", "潮汐" if i in (0, 12) else f"索引{i}"],
+                         "content": f"航线记录第{i}卷", "extensions": {"code": i}}
+                        for i in range(14)
+                    ],
+                }).json()["data"]
+                click("#btn-find")
+                click(".finder [data-area=books]")
+                wait("document.querySelector('.finder .lookup-go strong')?.textContent==='北线航路志'")
+                click(".finder [data-open]")
+                wait("document.querySelectorAll('#entries-box .panel').length===12")
+                type_filter('#entries-box textarea[data-i="0"]', "甲")
+                click("#entry-next")
+                assert js("document.querySelectorAll('#entries-box .panel').length") == 2
+                type_filter('#entries-box textarea[data-i="12"]', "乙")
+                click('[data-remove="12"]')
+                click("#undo-entry")
+                js("""(()=>{const f=document.querySelector('#entry-filter');f.value='repeat';
+                    f.dispatchEvent(new Event('change'))})()""")
+                assert js("document.querySelectorAll('#entries-box .panel').length") == 2
+                type_filter("#entry-search", "乙")
+                wait("document.querySelectorAll('#entries-box .panel').length===1")
+                click(".modal #btn-save")
+                wait("!document.querySelector('#entries-box')")
+                saved = http.get(f"/api/v1/world-books/{book['id']}", headers=u["headers"]).json()["data"]
+                assert len(saved["entries"]) == 14
+                assert saved["entries"][12]["extensions"]["code"] == 12
+                assert "甲" in saved["entries"][0]["content"] and "乙" in saved["entries"][12]["content"]
                 click('#nav [data-route="books"]')
                 wait("!!document.querySelector('#f-q')")
                 type_filter("#f-q", "雨夜")
                 wait("document.querySelector('#library-results')?.innerText.includes('没有匹配')")
                 assert js("document.activeElement.id === 'f-q'")
 
+                click("#btn-find")
+                click(".finder [data-area=presets]")
+                wait("!!document.querySelector('.finder [data-pin]')")
+                click(".finder [data-open]")
+                wait("!!document.querySelector('#btn-add-block')")
+                click("#btn-back")
+                wait("!!document.querySelector('.catalog-tools input')")
+                click('#nav [data-route="storage"]')
+                wait("!!document.querySelector('.storage-form #btn-test')")
+                assert js("document.documentElement.scrollWidth <= innerWidth")
                 c.send("Page.reload")
                 wait("!!document.querySelector('.session-item')")
                 assert js("document.documentElement.dataset.paper === 'night'")
@@ -425,8 +505,8 @@ def test_chat_browser(monkeypatch, tmp_path):
                 click('#nav [data-route="plugins"]')
                 wait("!!document.querySelector('#view [data-use-theme]')")
                 nebula = js("document.querySelector('#view [data-use-theme]').dataset.useTheme")
-                for key in ("big_text", "dark_theme"):
-                    response = http.post(f"/api/v1/plugins/catalog/{key}", headers=u["headers"])
+                for catalog_key in ("big_text", "dark_theme"):
+                    response = http.post(f"/api/v1/plugins/catalog/{catalog_key}", headers=u["headers"])
                     assert response.status_code == 201, response.text
                 dark = response.json()["data"]["id"]
                 click("#btn-reading")
@@ -453,6 +533,163 @@ def test_chat_browser(monkeypatch, tmp_path):
                 wait(bg + " === '#0b0f19'")
                 wait("getComputedStyle(document.body).backgroundImage.includes('radial-gradient')")
                 wait("!!document.querySelector('#view [data-use-theme][aria-pressed=true]')")
+                # 开局、卡内预览、操作结算与窄屏存档共用真实浏览器，不启动额外服务。
+                click('#nav [data-route="cards"]')
+                wait("!!document.querySelector('#btn-game-example')")
+                click("#btn-new")
+                wait("!!document.querySelector('#game-starter')")
+                click("#game-starter")
+                click("#game-check")
+                wait("!!document.querySelector('.draft-game select')")
+                js("""(()=>{const s=document.querySelector('.draft-game select');
+                        s.value='signal';s.dispatchEvent(new Event('change',{bubbles:true}))})()""")
+                wait("document.querySelector('.draft-game')?.innerText.includes('成功率')")
+                click(".modal-foot [data-close]")
+                click('#btn-game-example')
+                wait("!!document.querySelector('#btn-json-import')")
+                assert js("document.querySelector('[name=card_json]').value.includes('雾谷驿站')")
+                click("#btn-json-import")
+                wait("!!document.querySelector('[data-start-card][aria-label*=雾谷驿站]')")
+                click("#f-game")
+                wait("document.querySelectorAll('[data-start-card]').length===1")
+                assert js("!!document.querySelector('[data-start-card][aria-label*=雾谷驿站]')")
+                click('[data-start-card][aria-label*=雾谷驿站]')
+                wait("!!document.querySelector('#btn-create')")
+                click("#btn-create")
+                wait("!!document.querySelector('.game-stage [data-free]')")
+                assert js("document.querySelector('.game-stage').matches(':modal')")
+                js("window.firstSky=document.querySelector('.gm-horizon')")
+                click('.game-stage [data-tab="市集"]')
+                click('.game-stage [data-choice="buy:herb"]')
+                click('.game-stage [data-queue]')
+                wait("!!document.querySelector('.game-stage [data-next]')")
+                js("document.querySelector('[data-next]').value='craft:potion'")
+                click(".game-stage [data-append]")
+                wait("document.querySelectorAll('.game-stage .gm-content article').length===2")
+                click(".game-stage [data-back]")
+                click('.game-stage [data-tab="地图"]')
+                click('.game-stage [data-route="ridge"]')
+                wait("!!document.querySelector('.gm-route-info')")
+                assert js("document.querySelector('.gm-route-info').innerText.includes('白帆渡口')")
+                click(".game-stage [data-back]")
+                click('.game-stage [data-tab="行动"]')
+                assert js("window.firstSky===document.querySelector('.gm-horizon')")
+                in_reach(".game-stage [data-close]")
+                click(".game-stage [data-close]")
+                wait("!!document.querySelector('#messages iframe')?.contentDocument?.querySelector('[data-game]')")
+                frame = "document.querySelector('#messages iframe').contentDocument"
+                js(frame + ".querySelector('[data-game]').click()")
+                wait("!!document.querySelector('.game-stage [data-run]')")
+                assert js("document.querySelector('.game-stage').innerText.includes('成功率')")
+                click(".game-stage [data-back]")
+                js("""(()=>{const el=document.querySelector('[data-free]');el.value='买入草药，然后合成药膏';
+                    el.dispatchEvent(new Event('input',{bubbles:true}))})()""")
+                click('.game-stage [data-plan=local]')
+                wait("!!document.querySelector('[data-sequence]')")
+                click('[data-sequence]')
+                wait("document.querySelector('.gm-prose')?.textContent === '合成 药膏'")
+                assert js(frame + ".querySelector('[data-game-bind]').textContent==='56'")
+                resize(360, 760)
+                click('.game-stage [data-tab="地图"]')
+                wait("!!document.querySelector('.gm-map')")
+                assert js("document.querySelector('.game-stage').scrollWidth <= innerWidth")
+                click('.game-stage [data-tab="存档"]')
+                click('.game-stage [data-load=auto]')
+                click('.game-stage [data-confirm]')
+                wait("document.querySelector('.gm-feedback')?.textContent==='已载入游戏进度'")
+                assert js(frame + ".querySelector('[data-game-bind]').textContent==='60'")
+                click('.game-stage [data-tab="地图"]')
+                click('.game-stage [data-choice="go:port"]')
+                click('.game-stage [data-run]')
+                scene = "document.querySelector('.gm-html iframe')?.contentDocument"
+                wait("!!"+scene+"?.querySelector('button[data-game]')")
+                js(scene+".querySelector('button[data-game]').click()")
+                wait("document.querySelector('.gm-current')?.textContent==='市集'")
+                click(".game-stage [data-close]")
+                resize(1280, 900)
+                # 跨页显示、切换原文、查找结果，均使用真实接口与无脚本沙箱。
+                click("#btn-reading")
+                click(".modal [name=paper][value=ink]")
+                click(".modal .x-btn")
+                guide = make_card(http, u, name="迟舟", greeting="旧票上写着灯塔的坐标。")
+                story = make_session(http, u, guide["id"], p["id"], title="雾港来信")
+                with session_scope() as db:
+                    target = db.get(NarrativeSession, story["id"])
+                    rule = dict(placement=[2], findRegex="/灯塔/g", replaceString="<b>白帆灯塔</b>", markdownOnly=True)
+                    preset = PromptPreset(user_id=target.user_id, name="海图",
+                                          config={"raw_extensions":{"regex_scripts":[rule]}})
+                    db.add(preset)
+                    db.flush()
+                    target.prompt_preset_id = preset.id
+                    for i in range(21):
+                        question, reply = (
+                            ("港口为何停航？", "有人看见了海雾深处的那座灯塔。") if i == 18 else
+                            ("沿旧路向南，去海边看看。", "木板桥尽头，系着一只没上锁的小船。") if i == 19 else
+                            ("我把船推下水，等雾散开。", "灯塔的光从雾中扫过，照见水面上一条银白的小径。") if i == 20 else
+                            (f"第 {i + 1} 天，继续航行。", "船头向南，初见岛屿。")
+                        )
+                        db.add(Message(session_id=target.id, role="user", content=question))
+                        db.add(Message(session_id=target.id, role="assistant", content=reply))
+                    target.message_count += 42
+                click("#btn-home")
+                wait("!!document.querySelector('.story-summary h2')")
+                pick(story["id"])
+                wait("document.querySelector('#chat-title')?.textContent==='雾港来信'")
+                wait("document.querySelectorAll('.msg-body[data-regex-view]').length===2")
+                click('[data-act="earlier"]')
+                wait("document.querySelectorAll('.msg-body[data-regex-view]').length===3")
+                first = ".msg.assistant [data-act=regex-view]"
+                click(first)
+                wait("document.querySelector('.msg.assistant .msg-body').textContent==='旧票上写着灯塔的坐标。'")
+                click(first)
+                wait("document.querySelector('.msg.assistant .msg-body iframe')?.contentDocument?.body?.innerText.includes('白帆灯塔')")
+                draft("等潮水涨起来")
+                click("[data-act=find]")
+                type_filter(".story-find input", "灯塔")
+                click(".story-find button")
+                wait("document.querySelectorAll('.find-hit').length===3")
+                click(".find-hit")
+                wait("document.querySelector('.found-msg[data-current]')?.innerText.includes('银白')")
+                click("[data-older]")
+                wait("document.querySelector('.found-msg[data-current]')?.innerText.includes('海雾')")
+                key("ArrowRight", "ArrowRight", 39)
+                wait("document.querySelector('.found-msg[data-current]')?.innerText.includes('旧票')")
+                key("ArrowLeft", "ArrowLeft", 37)
+                wait("document.querySelector('.found-msg[data-current]')?.innerText.includes('海雾')")
+                assert js("document.querySelectorAll('.found-msg').length===5")
+                resize(390, 844)
+                in_reach("[data-newer]")
+                assert js("document.querySelector('.modal-mask:last-child .modal').scrollWidth <= innerWidth")
+                click("[data-newer]")
+                wait("document.querySelector('.found-msg[data-current]')?.innerText.includes('银白')")
+                key("Escape", "Escape", 27)
+                key("Escape", "Escape", 27)
+                wait("!document.querySelector('.modal-mask')")
+                assert js("document.querySelector('#composer-input').value==='等潮水涨起来'")
+                resize(1280, 900)
+                click('[data-act="memories"]')
+                wait("!!document.querySelector('#btn-ms-run')")
+                click("#btn-ms-anchor-add")
+                type_filter("#ms-anchors input[data-anchor]", "潮退后再出海")
+                js("""(()=>{const el=document.querySelector('[name=ms-mode]');el.value='copy';
+                    el.dispatchEvent(new Event('input',{bubbles:true}))})()""")
+                assert js("document.querySelector('#btn-ms-run').disabled")
+                assert js("!document.querySelector('#ms-unsaved').hidden")
+                assert js("document.querySelector('[name=ms-provider]').disabled")
+                js("""(()=>{const el=document.querySelector('[name=ms-enabled]');if(!el.checked)el.click()})()""")
+                click("#btn-ms-save")
+                wait("document.querySelector('#btn-ms-run')?.disabled===false")
+                assert js("document.querySelector('#ms-anchors input[data-anchor]').value==='潮退后再出海'")
+                assert js("document.querySelector('#ms-estimate').textContent.includes('本地整理')")
+                click("#btn-ms-run")
+                wait("document.querySelector('[name=ms-content]')?.value.includes('灯塔')")
+                assert js("document.querySelector('#ms-anchors input[data-anchor]').value==='潮退后再出海'")
+                assert js("document.querySelector('#btn-ms-restore').disabled")
+                click("[name=ms-remind]")
+                click("#btn-ms-save")
+                wait("document.querySelector('#btn-ms-run')?.disabled===false")
+                assert js("document.querySelector('#btn-ms-restore').disabled")
+                click(".modal .x-btn")
                 click("#btn-logout")
                 wait("!!document.querySelector('#form-login')")
                 assert not js("!!document.querySelector('#hne-plugin-theme')")

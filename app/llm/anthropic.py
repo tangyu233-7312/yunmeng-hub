@@ -49,31 +49,16 @@ Anthropic 要的却是一个具体的 token 数 `budget_tokens`，而且约束�
 
 from __future__ import annotations
 
-import json
-import time
 from collections.abc import Iterator
 from typing import Any
 
-from loguru import logger
-
-from app.core.exceptions import LLMProviderError
-from app.llm.base import BaseLLMProvider
-from app.llm.errors import (
-    LLMBadRequestError,
-    LLMUpstreamError,
-    normalize_exception,
-    normalize_http_error,
-)
-from app.llm.http_client import (
-    backoff_seconds,
-    is_retryable_exception,
-    post_with_retry,
-)
+from app.llm.errors import LLMBadRequestError, LLMUpstreamError, normalize_http_error
+from app.llm.http_provider import HttpChatProvider, stream_events
 from app.llm.params import ReasoningEffort
 from app.llm.schema import ChatMessage, ChatRequest, ChatResult, StreamChunk, TokenUsage
 
 
-class AnthropicProvider(BaseLLMProvider):
+class AnthropicProvider(HttpChatProvider):
     """适配 Anthropic Messages 协议（Claude 系列，以及兼容该协议的代理服务）。"""
 
     provider_type = "anthropic"
@@ -85,7 +70,7 @@ class AnthropicProvider(BaseLLMProvider):
     supports_mid_conversation_system = False
 
     MESSAGES_PATH = "messages"
-    MODELS_PATH = "models"
+    CHAT_PATH = MESSAGES_PATH
 
     #: Anthropic 要求的 API 版本头。不发送会直接返回 400。
     API_VERSION = "2023-06-01"
@@ -111,7 +96,7 @@ class AnthropicProvider(BaseLLMProvider):
     MIN_THINKING_BUDGET = 1024
 
     # ==================== 地址与请求头 ====================
-    def _messages_url(self, path: str = MESSAGES_PATH) -> str:
+    def _endpoint(self, path: str = MESSAGES_PATH) -> str:
         """拼接请求地址。
 
         Anthropic 的 base_url 有两种常见写法，这里都兼容：
@@ -125,6 +110,8 @@ class AnthropicProvider(BaseLLMProvider):
         base = self.base_url.rstrip("/")
         if base.endswith(f"/{path}"):
             return base
+        if base.endswith("/v1/messages"):
+            base = base.removesuffix("/messages")
         if base.endswith("/v1"):
             return f"{base}/{path}"
         return f"{base}/v1/{path}"
@@ -291,20 +278,6 @@ class AnthropicProvider(BaseLLMProvider):
         return payload, notes
 
     # ==================== 响应解析 ====================
-    @staticmethod
-    def _safe_json(response: Any) -> Any:
-        try:
-            return response.json()
-        except ValueError:
-            return response.text[:1000]
-
-    @staticmethod
-    def _loads(text: str) -> Any:
-        try:
-            return json.loads(text)
-        except (ValueError, TypeError):
-            return text
-
     def _map_stop_reason(self, stop_reason: str | None) -> str | None:
         """把 Anthropic 的 stop_reason 归一化成统一的 finish_reason。"""
         if stop_reason is None:
@@ -408,35 +381,6 @@ class AnthropicProvider(BaseLLMProvider):
             raw=body,
         )
 
-    # ==================== 非流式对话 ====================
-    def chat(self, request: ChatRequest) -> ChatResult:
-        url = self._messages_url()
-        payload, notes = self._build_payload(request, stream=False)
-
-        started = time.perf_counter()
-        try:
-            response = post_with_retry(
-                self._client,
-                url,
-                headers=self._headers(),
-                payload=payload,
-                max_retries=self.max_retries,
-                provider_label=self.label,
-            )
-        except BaseException as exc:  # noqa: BLE001
-            raise self._normalize_exception(exc, endpoint=url) from exc
-
-        latency_ms = int((time.perf_counter() - started) * 1000)
-
-        if response.status_code != 200:
-            self._raise_for_status(
-                response.status_code, self._safe_json(response), url=url, payload=payload
-            )
-
-        return self._parse_chat_response(
-            self._safe_json(response), latency_ms, notes=notes
-        )
-
     # ==================== 流式对话 ====================
     def _parse_stream_event(self, event_type: str | None, event: dict[str, Any]) -> StreamChunk | None:
         """解析一个 Anthropic 命名事件。
@@ -485,38 +429,8 @@ class AnthropicProvider(BaseLLMProvider):
         需要同时跟踪 `event:` 行与 `data:` 行 —— 这是与 OpenAI 协议最大的形式差异。
         不过 JSON 体内部也有 "type" 字段，两者取其一即可，这里优先用 JSON 里的。
         """
-        current_event: str | None = None
-        # message_start 里只有 input_tokens，output_tokens 在 message_delta 才给出，
-        # 所以要把输入 token 暂存起来，最后合并成完整用量。
         prompt_tokens = 0
-
-        for raw_line in response.iter_lines():
-            if not raw_line:
-                continue
-            line = raw_line.strip()
-            if not line or line.startswith(":"):
-                continue
-
-            if line.startswith("event:"):
-                current_event = line[len("event:") :].strip()
-                continue
-
-            if not line.startswith("data:"):
-                continue
-
-            data = line[len("data:") :].strip()
-            if not data or data == "[DONE]":
-                continue
-
-            try:
-                event = json.loads(data)
-            except json.JSONDecodeError:
-                logger.debug("{} 跳过无法解析的流式片段: {}", self.label, data[:120])
-                continue
-
-            if not isinstance(event, dict):
-                continue
-
+        for current_event, event in stream_events(response, stop_at_done=False):
             event_type = event.get("type") or current_event
 
             # 记录输入 token（只在 message_start 出现）
@@ -538,87 +452,3 @@ class AnthropicProvider(BaseLLMProvider):
 
             if event_type == "message_stop":
                 break
-
-    def stream_chat(self, request: ChatRequest) -> Iterator[StreamChunk]:
-        """流式对话。
-
-        与非流式路径一样：**只在尚未吐出任何内容时才允许重试**，
-        避免前端看到重复错乱的文本。
-        """
-        url = self._messages_url()
-        payload, notes = self._build_payload(request, stream=True)
-
-        if notes:
-            yield StreamChunk(notes=list(notes))
-
-        emitted = False
-        attempt = 0
-
-        while True:
-            attempt += 1
-            try:
-                with self._client.stream(
-                    "POST", url, headers=self._headers(), json=payload
-                ) as response:
-                    if response.status_code != 200:
-                        raw = response.read().decode("utf-8", errors="replace")
-                        self._raise_for_status(
-                            response.status_code, self._loads(raw), url=url, payload=payload
-                        )
-
-                    for chunk in self._iter_stream(response):
-                        if not chunk.is_empty:
-                            emitted = True
-                        yield chunk
-                    return
-
-            except LLMProviderError:
-                raise
-            except BaseException as exc:  # noqa: BLE001
-                can_retry = (
-                    not emitted
-                    and attempt <= self.max_retries
-                    and is_retryable_exception(exc)
-                )
-                if not can_retry:
-                    raise self._normalize_exception(exc, endpoint=url) from exc
-
-                wait = backoff_seconds(attempt)
-                logger.warning(
-                    "{} 流式连接中断（尚未输出内容），{:.1f} 秒后重试（第 {}/{} 次）",
-                    self.label,
-                    wait,
-                    attempt,
-                    self.max_retries,
-                )
-                time.sleep(wait)
-
-    # ==================== 模型列表 ====================
-    def list_models(self) -> list[str]:
-        """获取可用模型列表。Anthropic 的 /v1/models 返回结构与 OpenAI 类似。"""
-        url = self._messages_url(self.MODELS_PATH)
-        try:
-            response = self._client.get(url, headers=self._headers())
-        except BaseException as exc:  # noqa: BLE001
-            raise normalize_exception(exc, provider_label=self.label, endpoint=url) from exc
-
-        if response.status_code != 200:
-            raise normalize_http_error(
-                response.status_code,
-                self._safe_json(response),
-                provider_label=self.label,
-                endpoint=url,
-            )
-
-        body = self._safe_json(response)
-        data = body.get("data") if isinstance(body, dict) else None
-        if not isinstance(data, list):
-            return []
-
-        models: list[str] = []
-        for item in data:
-            if isinstance(item, dict) and item.get("id"):
-                models.append(str(item["id"]))
-            elif isinstance(item, str):
-                models.append(item)
-        return sorted(models)

@@ -41,6 +41,7 @@ def capture(db, session) -> str:
     return json.dumps(
         {
             "state": session.state_json,
+            **({"game": session.game_json} if session.game_rev else {}),
             "cards": [{k: getattr(row, k) for k in CARD_FIELDS} for row in rows],
         },
         ensure_ascii=False,
@@ -65,6 +66,11 @@ def restore_state(db, session, checkpoint: str | None) -> None:
         else ("旧存档缺少该轮状态快照，未沿用后续状态，请核对并手动纠正状态栏。")
     )
     session.state_json = data.get("state")
+    if session.game_rev and data.get("game"):
+        from app.narrative.game.core import token
+
+        session.game_json = data["game"]
+        session.game_rev = token()
     db.execute(delete(CardState).where(CardState.session_id == session.id))
     for row in data.get("cards", []):
         db.add(CardState(session_id=session.id, **{k: row[k] for k in CARD_FIELDS}))
@@ -78,6 +84,8 @@ def candidate(session, prefix: list[Message]) -> NarrativeSession:
     )
     snap = prefix[-1].checkpoint_json
     draft.state_json = json.loads(snap)["state"] if snap else None
+    if snap and draft.game_rev:
+        draft.game_json = json.loads(snap).get("game", draft.game_json)
     summary.clip_history(draft, prefix)
     return draft
 

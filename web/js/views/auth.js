@@ -6,7 +6,6 @@ import { auth } from 'hne/api';
 import { $, mount, toastErr, toastOk } from 'hne/ui';
 // ★ 登录页也要能改存储（"登录不上是因为连错了库"这条必须能当场自救），
 //   所以直接复用「存储设置」页那一份实现，不另写一套表单。
-import { openStorageDialog } from 'hne/storage';
 
 import { icon } from 'hne/folio';
 
@@ -192,12 +191,13 @@ export function renderAuth(root, { onLoggedIn }) {
   //     上面还写着"当前存储：MySQL 数据库"，自相矛盾。
   const storageBtn = $('#btn-storage', root);
   if (storageBtn) {
-    storageBtn.addEventListener('click', () => {
-      openStorageDialog({
-        onSaved: () => {
-          refreshStorageNote();
-        },
-      });
+    storageBtn.addEventListener('click', async () => {
+      storageBtn.disabled = true;
+      try {
+        const { openStorageDialog } = await import('hne/storage');
+        if (storageBtn.isConnected) await openStorageDialog({ onSaved: refreshStorageNote });
+      } catch { toastErr('暂时无法打开存储设置'); }
+      finally { storageBtn.disabled = false; }
     });
   }
 

@@ -17,6 +17,7 @@
    ============================================================ */
 
 import { api, session } from 'hne/api';
+import { filterCatalog } from 'hne/workspace';
 import { icon, syncTheme } from 'hne/folio';
 import {
   $,
@@ -174,6 +175,11 @@ export async function renderPlugins(root, ctx = {}) {
   activeSignal = freshViewSignal('plugins', ctx.signal);
   boundSignal = null;
   await renderList(root, activeSignal.signal);
+  if (ctx.itemId && !ctx.signal?.aborted) {
+    const row = state.items.find(x => x.id === ctx.itemId);
+    if (row && $('[data-view="plugins"]', root)) openEditor(root, row);
+    else toastErr('插件不可用，请刷新后重试');
+  }
   // 首次进入插件页可能刚初始化账号的默认主题。同步一次，避免重启后才变色。
   if (!ctx.signal?.aborted) await applyPluginTheme();
 }
@@ -199,7 +205,7 @@ async function renderListInner(root, signal) {
 
   let page;
   try {
-    page = await api.get('/plugins', undefined, { timeoutMs: 20000 });
+    page = await api.get('/plugins', undefined, { timeoutMs: 20000, signal });
   } catch (err) {
     if (!isCurrent()) return;
     mountError(root, err.toDisplay ? err.toDisplay() : String(err), () =>
@@ -246,6 +252,10 @@ async function renderListInner(root, signal) {
   );
 
   if (bindSignal.aborted) return;
+  filterCatalog(root, 'plugins', state.items, p => [p.name, p.author, KIND_LABEL[p.kind], p.kind], [
+    ['已启用', p => p.enabled], ['已停用', p => !p.enabled],
+    ...Object.entries(KIND_LABEL).map(([kind, label]) => [label, p => p.kind === kind]),
+  ]);
   bindThemes($('.theme-picker', root), bindSignal);
   bindToolbar(root, bindSignal);
   if (boundSignal !== bindSignal) {
@@ -398,7 +408,7 @@ function bindActions(root, signal) {
       const cardEl = btn.closest('.cc');
       if (!cardEl) return;
       const id = Number(cardEl.dataset.id);
-      const isStale = () => activeSignal?.signal.aborted ?? true;
+      const isStale = () => signal.aborted || activeSignal?.signal !== signal;
       const restore = buttonLoading(btn);
       try {
         const act = btn.dataset.act;

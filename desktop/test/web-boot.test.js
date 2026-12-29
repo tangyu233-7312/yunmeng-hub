@@ -24,7 +24,7 @@ async function boot({ embedded = 'old', live = 'new', search = '', stamps = [], 
     sessionStorage: { getItem: (key) => storage.get(key), setItem: (key, value) => storage.set(key, value) },
     URLSearchParams,
     fetch: async (url, options) => {
-      requests.push({ url, cache: options.cache });
+      requests.push({ url, cache: options.cache, method: options.method });
       if (fail) throw new Error('test network failure');
       return { headers: { get: (key) => key === 'X-HNE-Web-Version' ? live : null } };
     },
@@ -35,7 +35,7 @@ async function boot({ embedded = 'old', live = 'new', search = '', stamps = [], 
 
 test('web boot reloads a stale page using the live version and no-store', async () => {
   const result = await boot();
-  assert.deepEqual(result.requests, [{ url: '/console/', cache: 'no-store' }]);
+  assert.deepEqual(result.requests, [{ url: '/console/', cache: 'no-store', method: 'HEAD' }]);
   assert.deepEqual(result.redirects, ['/console/?v=new']);
   assert.equal(result.banners.length, 0);
   assert.equal(JSON.parse(result.storage.get('hne_web_version')).length, 1);

@@ -77,7 +77,7 @@ class FailoverAdapter:
     def chat(self, request: ChatRequest) -> ChatResult:
         try:
             return self._primary.chat(request)
-        except BaseException as exc:  # noqa: BLE001 - 要判断类型后再决定抛不抛
+        except Exception as exc:
             if not _should_failover(exc):
                 raise
             logger.warning(
@@ -98,7 +98,7 @@ class FailoverAdapter:
                 if chunk.delta or chunk.reasoning_delta:
                     emitted = True
                 yield chunk
-        except BaseException as exc:  # noqa: BLE001
+        except Exception as exc:
             # ★ 已经输出过内容就不再切换（否则用户会看到两个模型的文字拼在一起）
             if emitted or not _should_failover(exc):
                 raise
@@ -116,7 +116,7 @@ class FailoverAdapter:
         for adapter in (self._primary, self._fallback):
             try:
                 adapter.close()
-            except BaseException:  # noqa: BLE001 - 关连接失败不该影响对话
+            except Exception:
                 logger.debug("关闭适配器时出错（已忽略）")
 
     def _switched_note(self, exc: BaseException) -> str:

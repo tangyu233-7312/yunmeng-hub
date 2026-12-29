@@ -1,0 +1,153 @@
+/* 共用工作区。沿用基础色与插件层，避免固定页面主题。 */
+@layer console {
+  .home-pins:empty { display:none }
+  .home-pins {
+    display:flex; gap:9px; flex:none; overflow-x:auto; max-width:100%;
+    padding-block:4px 9px; margin-top:24px; scrollbar-width:thin;
+  }
+  .home-pins:not(:empty) + .shortcuts { margin-top:16px }
+  .home-pins button {
+    display:inline-flex; align-items:center; gap:10px; color:var(--text);
+    border:1px solid var(--border-strong); border-radius:6px; white-space:nowrap;
+    background:color-mix(in srgb,var(--panel) 85%,transparent); padding:10px 14px;
+  }
+  .home-pins span { max-width:16em; overflow:hidden; text-overflow:ellipsis }
+  .home-pins svg { color:var(--brand) }
+  .home-pins button:hover { background:var(--brand-soft); border-color:var(--brand) }
+  .story-foot [data-find-all] { gap:10px }
+  .story-foot { flex-wrap:wrap }
+  .shortcuts { flex-shrink:0 }
+  @container paper (max-width:420px) {
+    .story-foot .btn { gap:10px; padding:10px 15px; font-size:14px }
+    .home-pins { gap:7px }
+    .home-pins button { padding:10px 9px; gap:6px; font-size:13px }
+  }
+  :root[data-preview=hide] :is(.last-preview,.si-preview) { display:none }
+  :root[data-preview=hide] .story-foot { margin-top:26px }
+  :root[data-density=compact] #session-list .session-item { padding-block:6px; margin-block:0 }
+  :root[data-density=compact] .si-preview { -webkit-line-clamp:1; line-height:1.4 }
+  :root[data-density=compact] .shelf-item { padding-block:10px }
+  :root[data-density=compact] .view .grid { gap:10px }
+  :root[data-density=compact] .cc .cc-top { padding:10px 14px }
+  :root[data-density=compact] .cc .cc-body { padding:0 14px 6px }
+  :root[data-density=compact] .cc .cc-foot { padding:7px 10px }
+  :root[data-density=compact] table.list td { padding-block:8px }
+
+  /* 快捷面板。结果区自行滚动，切换分类时输入框保留焦点。 */
+  .modal.finder { width:min(660px,95vw); max-height:min(740px,90dvh); border-radius:12px }
+  .finder .modal-head { border-bottom:none; padding-bottom:4px }
+  .finder .modal-body { display:flex; flex-direction:column; padding-block:12px; gap:12px; min-height:0 }
+  .finder .modal-foot { justify-content:space-between; color:var(--text-faint); font-size:12px }
+  .lookup-input,.catalog-tools label {
+    display:flex; gap:10px; align-items:center; color:var(--text-faint); font-weight:400;
+    background:var(--surface-2); border:1px solid var(--border-strong); border-radius:6px;
+    padding-inline:13px; margin:0; flex-shrink:0;
+  }
+  .lookup-input:focus-within,.catalog-tools label:focus-within { border-color:var(--brand); color:var(--brand) }
+  .lookup-input input[type=search],.catalog-tools input[type=search] {
+    font-size:15px; padding:12px 0; background:transparent; border:0; outline:0; box-shadow:none; width:100%; min-width:0;
+  }
+  .lookup-tabs { display:flex; gap:4px; flex-wrap:wrap }
+  .finder button:is([data-area],[data-open],[data-pin]) {
+    border:0; color:var(--text-dim); border-radius:5px; background:transparent;
+    font:inherit; font-size:14px; padding:6px 12px;
+  }
+  .finder [data-area][aria-pressed=true],.finder [data-area]:hover { background:var(--brand-soft); color:var(--brand) }
+  .lookup-status { font-size:12.5px; color:var(--text-faint); padding:0 4px }
+  .lookup-list { min-height:0; overflow-y:auto; overscroll-behavior:contain; max-height:min(430px,49dvh); scrollbar-width:thin }
+  .lookup-row { display:flex; align-items:center; border-bottom:1px solid var(--border) }
+  .lookup-row.chosen,.lookup-row:hover,.lookup-row:focus-within { background:var(--surface); border-radius:6px }
+  .lookup-row .lookup-go { flex:1; min-width:0; text-align:left; display:flex; align-items:center; gap:14px; min-height:46px }
+  .lookup-row .lookup-go svg { color:var(--brand); flex-shrink:0 }
+  .lookup-go strong,.lookup-go span { white-space:nowrap; text-overflow:ellipsis; overflow:hidden }
+  .lookup-go strong { font-weight:500; color:var(--text) }
+  .lookup-go span { margin-left:auto; font-size:12px; color:var(--text-faint); max-width:40% }
+  .lookup-row [data-pin] { display:grid; place-items:center; min-height:42px }
+  .lookup-row [data-pin][aria-pressed=true],.lookup-row [data-pin]:hover { color:var(--brand) }
+  .lookup-row [data-pin][aria-pressed=true] svg { fill:currentColor }
+  .catalog-tools { display:flex; align-items:center; gap:12px; margin:16px 0; flex-wrap:wrap }
+  .catalog-tools label { flex:1; min-width:min(180px,100%); max-width:450px }
+  .catalog-tools input[type=search] { font-size:14px; padding:10px 0 }
+  .catalog-tools select { width:auto; min-width:128px; max-width:100%; min-height:41px }
+  .catalog-tools output { margin-left:auto; color:var(--text-faint); font-size:13px; font-variant-numeric:tabular-nums }
+  .entry-tools {
+    position:sticky; top:0; z-index:1; background:var(--panel); padding-block:12px;
+    display:flex; gap:9px; align-items:center; flex-wrap:wrap; margin-block:12px;
+    border-block:1px solid var(--border);
+  }
+  .entry-tools input[type=search] { width:auto; flex:1; min-width:130px }
+  .entry-tools select { width:auto; max-width:45% }
+  .entry-pages { display:flex; gap:9px; align-items:center; margin-left:auto; font-size:13px }
+  .modal.story-lookup { width:min(700px,96vw) }
+  #ms-unsaved { color:var(--brand); padding:7px 10px; border-left:2px solid currentColor; background:var(--brand-soft) }
+  :root[data-paper=ink] .toast.ok { border-left-color:var(--brand); background:var(--surface); color:var(--text) }
+  .story-lookup .story-find { position:sticky; top:0; padding:6px 0; background:var(--panel); z-index:1 }
+  .story-lookup .find-hit { display:grid; grid-template-columns:minmax(46px,16%) 1fr; gap:16px; padding:14px 6px }
+  .story-lookup .find-hit strong { overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+  .story-lookup .found-msg { border-inline-start:2px solid transparent; padding:10px 16px }
+  .story-lookup .found-msg[data-current] { border-color:var(--brand); border-radius:0 4px 4px 0 }
+  .story-lookup mark { background:var(--brand); color:var(--button-ink); border-radius:2px; padding:1px 3px }
+  .story-lookup .hit-pager { display:flex; align-items:center; gap:10px; margin-right:auto }
+  .hit-pager output { min-width:48px; text-align:center; font-variant-numeric:tabular-nums; color:var(--text-dim) }
+  @media(max-width:520px) {
+    .story-lookup .find-hit { display:block }
+    .story-lookup .modal-foot { padding:11px; gap:7px }
+    .story-lookup .modal-foot .btn { padding:9px; font-size:13px; min-height:40px }
+    .story-lookup .hit-pager { gap:3px }
+  }
+  #entries-box .panel { padding:16px }
+  #entries-box textarea { resize:vertical }
+
+  /* 暮墨以分隔线组织信息。强调色留给主操作和当前选择。 */
+  :root[data-paper=ink] {
+    --shadow:none; --warn-soft:#382f2e; --warn-border:#664e3c; --warn-text:#f5d7b3;
+    --star:#f1d1ae; --orbit-shade:#312e40;
+  }
+  :root[data-paper=ink] .auth-plate::before { filter:sepia(.16) saturate(.75) }
+  :root[data-paper=ink] .nav-item.active:after { display:none }
+  :root[data-paper=ink] .page-head {
+    padding-bottom:20px; border-bottom:1px solid var(--border-strong); margin-bottom:20px;
+  }
+  :root[data-paper=ink] .page-head h1 { display:flex; align-items:center; gap:12px }
+  :root[data-paper=ink] .page-head h1::before {
+    content:""; width:4px; height:23px; display:inline-block; background:var(--brand);
+  }
+  :root[data-paper=ink] .page-head .sub { color:var(--text-faint) }
+  :root[data-paper=ink] :is(.toolbar,.guide,.cc,.modal,.storage-form) { box-shadow:none }
+  :root[data-paper=ink] .cc-foot { background:var(--surface-2) }
+  :root[data-paper=ink] .cc .cc-avatar { width:44px; height:48px; flex:0 0 44px }
+  :root[data-paper=ink] [data-view=books] .cc-avatar {
+    border-radius:3px 6px 6px 3px; border-left:4px double currentColor;
+  }
+  :root[data-paper=ink] .cc .cc-name { font-family:var(--book-font); font-weight:600 }
+  :root[data-paper=ink] .cc-desc { color:var(--text-dim); line-height:1.7 }
+  :root[data-paper=ink] .cc-body .badge { border-radius:4px }
+  :root[data-paper=ink] :is(.segmented,.btn,.auth-tabs,.panel,.cc) { border-radius:6px }
+  :root[data-paper=ink] #chat-main .composer { border-radius:8px }
+  :root[data-paper=ink] #chat-main .msg.user .msg-body { color:var(--text) }
+  :root[data-paper=ink] .badge.info { background:#302e42; color:#d3c6f2; border-color:#494366 }
+  :root[data-paper=ink] :is(.guide,.cc .cc-foot,.page-head) { border-color:var(--border) }
+  :root[data-paper=ink] .view table.list th { background:var(--surface); color:var(--text-dim) }
+
+  @media (min-width:861px) and (max-width:1380px) {
+    #btn-reading span,.topbar .user-chip { display:none }
+  }
+  @media (min-width:861px) and (max-width:945px) {
+    body .topbar { gap:6px; padding-inline:6px }
+    .topbar .nav-item { padding-inline:4px }
+    .topbar-right .ghost-btn { padding:6px }
+  }
+  @media (max-width:600px) {
+    .modal.finder { width:100%; max-height:93dvh }
+    .finder .modal-body { padding:10px 14px }
+    .finder .modal-foot { padding:10px 14px }
+    .finder .modal-foot span:first-child { display:none }
+    .finder .lookup-tabs { gap:1px; justify-content:space-between }
+    .finder button[data-area] { padding:7px 5px; font-size:13px }
+    .finder .lookup-go { padding-inline:8px; gap:9px }
+    .catalog-tools { gap:8px }
+    .catalog-tools label { min-width:135px }
+    .catalog-tools select { min-width:100px }
+    .catalog-tools output { flex-basis:100%; text-align:end }
+  }
+}

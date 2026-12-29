@@ -57,6 +57,7 @@ class MessageOut(BaseModel):
 class SessionBrief(BaseModel):
     """会话列表项（★ 精简结构：不带消息正文，只有一条预览）。"""
 
+    game_enabled: bool = False
     id: int
     title: str
     status: Literal["active", "archived"]
@@ -228,6 +229,7 @@ class MemoryFactCreate(BaseModel):
 class SessionDetail(BaseModel):
     """会话详情（含消息历史）。"""
 
+    game_enabled: bool = False
     id: int
     title: str
     status: Literal["active", "archived"]
@@ -520,7 +522,7 @@ class MessageSearch(BaseModel):
     """当前会话内的原文检索。关键词只放请求体，避免写进 URL。"""
 
     query: str = Field(min_length=1, max_length=100)
-    before_id: int | None = Field(default=None, gt=0)
+    before_id: int | None = Field(default=None, gt=0, le=2**63 - 1)
 
     @field_validator("query")
     @classmethod

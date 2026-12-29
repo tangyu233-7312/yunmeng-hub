@@ -43,37 +43,25 @@
 
 from __future__ import annotations
 
-import json
-import time
 from collections.abc import Iterator
+from threading import Lock
 from typing import Any
 
 from loguru import logger
 
-from app.core.exceptions import LLMProviderError
-from app.llm.base import BaseLLMProvider
-from app.llm.errors import (
-    LLMUpstreamError,
-    normalize_exception,
-    normalize_http_error,
-)
-from app.llm.http_client import (
-    backoff_seconds,
-    is_retryable_exception,
-    post_with_retry,
-)
+from app.llm.errors import LLMUpstreamError, normalize_http_error
+from app.llm.http_provider import HttpChatProvider, stream_events
 from app.llm.params import ReasoningEffort
 from app.llm.schema import ChatRequest, ChatResult, StreamChunk, TokenUsage
 
 
-class OpenAICompatibleProvider(BaseLLMProvider):
+class OpenAICompatibleProvider(HttpChatProvider):
     """适配 OpenAI /chat/completions 协议的所有服务。"""
 
     provider_type = "openai_compatible"
     supports_model_listing = True
 
     CHAT_PATH = "chat/completions"
-    MODELS_PATH = "models"
 
     def __init__(self, **kwargs: Any) -> None:
         """构造时就把「base_url 里混进了接口路径」这种配置错误拦下来。
@@ -177,35 +165,14 @@ class OpenAICompatibleProvider(BaseLLMProvider):
             max_tokens=payload.get("max_tokens"),
         )
 
-        if stream:
-            # ★ 是否请求「流式返回 token 用量」：OpenAI 需要 stream_options，
-            #   但部分厂商不支持这个字段并会直接报 400，
-            #   所以默认不发送，需要时可通过配置的 extra_params 显式打开：
-            #       {"stream_options": {"include_usage": true}}
-            #   这里不做任何默认注入，保证最大兼容性。
-            pass
-
+        # 兼容性结论只适用于当前上游和模型。同名模型可以由多个不同网关提供。
+        if "reasoning_effort" in payload:
+            with self._effort_lock:
+                rejected = self._capability_key(payload) in self._unsupported
+            if rejected:
+                payload.pop("reasoning_effort")
+                notes.append("该模型此前已确认不支持「思考强度」，本次未发送 reasoning_effort")
         return payload, notes
-
-    # ==================== 响应解析 ====================
-    @staticmethod
-    def _safe_json(response: Any) -> Any:
-        """尽力把响应解析成 JSON；解析失败则返回原始文本。
-
-        有些厂商出错时返回的是 HTML 错误页而不是 JSON，
-        直接调用 response.json() 会抛出难以理解的异常。
-        """
-        try:
-            return response.json()
-        except ValueError:
-            return response.text[:1000]
-
-    @staticmethod
-    def _loads(text: str) -> Any:
-        try:
-            return json.loads(text)
-        except (ValueError, TypeError):
-            return text
 
     def _raise_if_business_error(self, body: Any) -> None:
         """识别「HTTP 200 但业务失败」这种最坑的返回。
@@ -227,7 +194,7 @@ class OpenAICompatibleProvider(BaseLLMProvider):
         if error is None and code_is_ok:
             return
 
-        logger.warning("{} 返回 HTTP 200 但响应体包含业务错误: {}", self.label, str(body)[:300])
+        logger.warning("{} 返回 HTTP 200 但响应体包含业务错误", self.label)
         raise normalize_http_error(200, body, provider_label=self.label)
 
     def _raise_for_status(
@@ -243,25 +210,23 @@ class OpenAICompatibleProvider(BaseLLMProvider):
             status_code, body, provider_label=self.label, endpoint=url
         )
 
-        # ★ 特别提示：reasoning_effort 是较新的参数，不少模型与网关还不认识它，
-        #   会直接返回 400「不支持的参数」。与其让用户对着一句英文报错发呆，
-        #   不如直接给出唯一的解法（正常情况下走不到这里 —— `_post_with_effort_fallback`
-        #   已经会自动去掉该参数重试一次并把结果如实回报）。
-        if status_code == 400 and "reasoning_effort" in payload:
-            detail = dict(error.detail or {})
-            detail["hint"] = (
-                "本次请求带上了 reasoning_effort 参数（来自「思考强度」设置）。"
-                "若错误信息提到不支持的参数 / unrecognized parameter，"
-                "说明该模型不支持思考强度设置，请把思考强度改回 auto。"
+        if status_code == 400 and ("reasoning_effort" in payload or self._effort_rejected(status_code, body)):
+            hint = (
+                "若服务端提示不支持 reasoning_effort，请把思考强度改回 auto。"
+                if "reasoning_effort" in payload
+                else "当前请求未携带 reasoning_effort，上游仍拒绝该参数。请确认思考强度为 auto，并检查网关的默认参数。"
             )
-            error.detail = detail
+            error.detail = {**(error.detail or {}), "hint": hint}
 
         raise error
 
     # ==================== 思考强度不被支持时的自动退回 ====================
     #
-    #: 缓存已明确拒绝 reasoning_effort 的模型，避免后续每次调用都多一次 400 和重试。
-    _EFFORT_UNSUPPORTED_MODELS: set[str] = set()
+    _unsupported: dict[tuple[str, str], None] = {}
+    _effort_lock = Lock()
+
+    def _capability_key(self, payload: dict[str, Any]) -> tuple[str, str]:
+        return self.base_url, str(payload.get("model") or self.model_name)
 
     def _effort_rejected(self, status_code: int, body: Any) -> bool:
         """判断这次 400 是不是「不认识 reasoning_effort」造成的。"""
@@ -276,64 +241,16 @@ class OpenAICompatibleProvider(BaseLLMProvider):
         )
         return any(marker in text for marker in markers)
 
-    def _post_with_effort_fallback(
-        self,
-        url: str,
-        payload: dict[str, Any],
-        *,
-        notes: list[str],
-        stream: bool,
-    ):
-        """发请求；若因 `reasoning_effort` 被拒，则**去掉它重试一次**并如实记录。
-
-        ★ 设计取舍（写在代码里，免得以后有人"顺手"改回去）：
-          · 上一版靠"探测模型是否支持思考强度"来决定发不发这个参数 —— 但实测发现
-            **用思考 token 数根本无法可靠判定**（DeepSeek 各档差异全在自然波动范围内，
-            见第二十七轮的实验记录）。于是那套探测既不可靠、又会给出错误结论。
-          · 现在改成"先发、被拒就退回"：这是**基于事实**的判定 —— 厂商明确回 400
-            才说明它不认识这个参数，比自己拿 token 数猜可靠得多。
-          · 代价是第一次会多一次失败请求；用 `_EFFORT_UNSUPPORTED_MODELS` 记住结论后
-            就不再重复尝试。
-        """
-        model = payload.get("model") or self.model_name
-        if "reasoning_effort" in payload and model in self._EFFORT_UNSUPPORTED_MODELS:
-            payload.pop("reasoning_effort", None)
-            notes.append(
-                "该模型此前已确认不支持「思考强度」，本次未发送 reasoning_effort"
-            )
-
-        response = post_with_retry(
-            self._client,
-            url,
-            headers=self._headers(),
-            payload=payload,
-            max_retries=self.max_retries,
-            provider_label=self.label,
-        )
-
-        if response.status_code != 200 and "reasoning_effort" in payload:
-            body = self._safe_json(response)
-            if self._effort_rejected(response.status_code, body):
-                self._EFFORT_UNSUPPORTED_MODELS.add(model)
-                logger.info(
-                    "{} 不支持 reasoning_effort（{}），已去掉该参数重试一次 | model={}",
-                    self.label, response.status_code, model,
-                )
-                retry_payload = {k: v for k, v in payload.items() if k != "reasoning_effort"}
-                response = post_with_retry(
-                    self._client,
-                    url,
-                    headers=self._headers(),
-                    payload=retry_payload,
-                    max_retries=self.max_retries,
-                    provider_label=self.label,
-                )
-                if response.status_code == 200:
-                    notes.append(
-                        "该模型不支持「思考强度」（服务器拒绝 reasoning_effort），"
-                        "本次已自动去掉该参数并成功 —— 想彻底不再尝试，请把思考强度改成 auto"
-                    )
-        return response
+    def _adjust_rejected(self, status: int, error: Any, payload: dict) -> str | None:
+        if "reasoning_effort" not in payload or not self._effort_rejected(status, error):
+            return None
+        key = self._capability_key(payload)
+        with self._effort_lock:
+            self._unsupported[key] = None
+            if len(self._unsupported) > 256:
+                self._unsupported.pop(next(iter(self._unsupported)))
+        payload.pop("reasoning_effort")
+        return "该模型不支持「思考强度」，本次已自动去掉 reasoning_effort 重试。"
 
     def _extract_content(self, message: dict[str, Any]) -> str:
         """从 message 字段中取出正文。
@@ -412,31 +329,6 @@ class OpenAICompatibleProvider(BaseLLMProvider):
             raw=body,
         )
 
-    # ==================== 非流式对话 ====================
-    def chat(self, request: ChatRequest) -> ChatResult:
-        url = self._endpoint(self.CHAT_PATH)
-        payload, notes = self._build_payload(request, stream=False)
-
-        started = time.perf_counter()
-        try:
-            response = self._post_with_effort_fallback(
-                url, payload, notes=notes, stream=False
-            )
-        except BaseException as exc:  # noqa: BLE001 - 统一转换后再抛
-            raise self._normalize_exception(exc, endpoint=url) from exc
-
-        latency_ms = int((time.perf_counter() - started) * 1000)
-
-        if response.status_code != 200:
-            self._raise_for_status(
-                response.status_code,
-                self._safe_json(response),
-                url=url,
-                payload=payload,
-            )
-
-        return self._parse_chat_response(self._safe_json(response), latency_ms, notes=notes)
-
     # ==================== 流式对话 ====================
     def _parse_stream_event(self, event: dict[str, Any]) -> StreamChunk | None:
         """解析一个 SSE 数据包。
@@ -481,34 +373,7 @@ class OpenAICompatibleProvider(BaseLLMProvider):
 
     def _iter_stream(self, response: Any) -> Iterator[StreamChunk]:
         """逐行读取 SSE 流并解析。"""
-        for raw_line in response.iter_lines():
-            if not raw_line:
-                continue
-
-            line = raw_line.strip()
-            if not line:
-                continue
-            # 以冒号开头的是 SSE 注释（常被用作心跳保活），直接忽略
-            if line.startswith(":"):
-                continue
-            # 只关心 data 行；event / id / retry 等字段本项目用不到
-            if not line.startswith("data:"):
-                continue
-
-            data = line[len("data:") :].strip()
-            if data == "[DONE]":
-                break
-
-            try:
-                event = json.loads(data)
-            except json.JSONDecodeError:
-                # 个别厂商会发送非 JSON 的心跳内容，忽略即可，不应中断整个流
-                logger.debug("{} 跳过无法解析的流式片段: {}", self.label, data[:120])
-                continue
-
-            if not isinstance(event, dict):
-                continue
-
+        for _, event in stream_events(response):
             # 流式过程中也可能混入业务错误（HTTP 200 但包体是 error）
             if event.get("error") and not event.get("choices"):
                 raise normalize_http_error(200, event, provider_label=self.label)
@@ -516,132 +381,3 @@ class OpenAICompatibleProvider(BaseLLMProvider):
             chunk = self._parse_stream_event(event)
             if chunk is not None:
                 yield chunk
-
-    def stream_chat(self, request: ChatRequest) -> Iterator[StreamChunk]:
-        """流式对话。
-
-        ==================== 关于重试的重要说明 ====================
-        流式请求**只能在「还没吐出任何内容」时重试**。
-
-        如果已经向前端推送了一段文字，此时连接断了再重试，
-        前端就会看到「前半段 + 重新开始的完整内容」这种重复错乱的输出。
-        所以这里用 emitted 标记：一旦产出过非空内容，就不再重试。
-        """
-        url = self._endpoint(self.CHAT_PATH)
-        payload, notes = self._build_payload(request, stream=True)
-
-        # 如果为适配协议做了调整，先发一个「元数据片段」告知调用方。
-        # 它没有正文内容（delta 为空），只消费 delta 的调用方会自动忽略它。
-        if notes:
-            yield StreamChunk(notes=list(notes))
-
-        emitted = False   # 是否已经产出过内容
-        attempt = 0       # 已尝试次数
-        effort_retried = False   # 是否已为「思考强度被拒」重试过（只做一次）
-
-        # ★ 与 `chat()` 同款处理：该模型此前已确认不接受 reasoning_effort → 直接不发
-        model = payload.get("model") or self.model_name
-        if "reasoning_effort" in payload and model in self._EFFORT_UNSUPPORTED_MODELS:
-            payload.pop("reasoning_effort", None)
-            yield StreamChunk(notes=[
-                "该模型此前已确认不支持「思考强度」，本次未发送 reasoning_effort"
-            ])
-
-        while True:
-            attempt += 1
-            try:
-                with self._client.stream(
-                    "POST", url, headers=self._headers(), json=payload
-                ) as response:
-                    # 非 200：读取错误体后抛出（此时还没产出内容，属于可重试范畴）
-                    if response.status_code != 200:
-                        raw = response.read().decode("utf-8", errors="replace")
-                        body = self._loads(raw)
-                        # ★ 首次遇到「不认识 reasoning_effort」→ 去掉它重试一次。
-                        #   放在这里而不是抛错，是为了让"用户设了思考强度、模型却不支持"
-                        #   这件事**不打断对话**（实测这类拒绝只发生在首字之前，可安全重试）。
-                        if (
-                            not effort_retried
-                            and not emitted
-                            and "reasoning_effort" in payload
-                            and self._effort_rejected(response.status_code, body)
-                        ):
-                            effort_retried = True
-                            self._EFFORT_UNSUPPORTED_MODELS.add(model)
-                            payload = {
-                                k: v for k, v in payload.items() if k != "reasoning_effort"
-                            }
-                            logger.info(
-                                "{} 流式请求被拒（不支持 reasoning_effort），"
-                                "已去掉该参数重试 | model={}", self.label, model,
-                            )
-                            yield StreamChunk(notes=[
-                                "该模型不支持「思考强度」（服务器拒绝 reasoning_effort），"
-                                "已自动去掉该参数重试 —— 想彻底不再尝试，请把思考强度改成 auto"
-                            ])
-                            continue
-                        self._raise_for_status(
-                            response.status_code, body, url=url, payload=payload
-                        )
-
-                    for chunk in self._iter_stream(response):
-                        if not chunk.is_empty:
-                            emitted = True
-                        yield chunk
-                    return
-
-            except LLMProviderError:
-                # 已经是语义化异常（鉴权失败 / 限流 / 超时等），交给上层处理
-                raise
-            except BaseException as exc:  # noqa: BLE001
-                can_retry = (
-                    not emitted
-                    and attempt <= self.max_retries
-                    and is_retryable_exception(exc)
-                )
-                if not can_retry:
-                    raise self._normalize_exception(exc, endpoint=url) from exc
-
-                wait = backoff_seconds(attempt)
-                logger.warning(
-                    "{} 流式连接中断（尚未输出内容），{:.1f} 秒后重试（第 {}/{} 次）",
-                    self.label,
-                    wait,
-                    attempt,
-                    self.max_retries,
-                )
-                time.sleep(wait)
-
-    # ==================== 模型列表 ====================
-    def list_models(self) -> list[str]:
-        """获取可用模型列表。
-
-        注意：并非所有厂商都实现了 /models 接口，调用失败时抛出语义化异常，
-        由调用方决定是否忽略。
-        """
-        url = self._endpoint(self.MODELS_PATH)
-        try:
-            response = self._client.get(url, headers=self._headers())
-        except BaseException as exc:  # noqa: BLE001
-            raise normalize_exception(exc, provider_label=self.label, endpoint=url) from exc
-
-        if response.status_code != 200:
-            raise normalize_http_error(
-                response.status_code,
-                self._safe_json(response),
-                provider_label=self.label,
-                endpoint=url,
-            )
-
-        body = self._safe_json(response)
-        data = body.get("data") if isinstance(body, dict) else None
-        if not isinstance(data, list):
-            return []
-
-        models: list[str] = []
-        for item in data:
-            if isinstance(item, dict) and item.get("id"):
-                models.append(str(item["id"]))
-            elif isinstance(item, str):
-                models.append(item)
-        return sorted(models)

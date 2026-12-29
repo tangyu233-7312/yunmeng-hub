@@ -52,6 +52,12 @@ export async function renderBooks(root, ctx = {}) {
   activeSignal = freshViewSignal('books', ctx.signal);
   boundSignal = null; // 新批次 → 允许重新绑一次
   await renderBookList(root, activeSignal.signal);
+  if (ctx.itemId && !ctx.signal?.aborted) {
+    try {
+      const book = await api.get(`/world-books/${ctx.itemId}`, null, { signal: ctx.signal });
+      if (!ctx.signal?.aborted) openBookEditor(root, book);
+    } catch (err) { if (!ctx.signal?.aborted) toastErr(err.toDisplay?.() || err.message); }
+  }
 }
 
 /** 只重新拉列表并重画，**不重新绑监听器**（监听器委托在 root 上，一直在） */
@@ -237,11 +243,11 @@ function bindBookActions(root, signal) {
       if (!cardEl) return; // 不属于世界书列表的按钮
       const id = Number(cardEl.dataset.id);
       // 判断"这一批还活着吗"要认**当前**批次：列表刷新后旧信号会被 abort
-      const isStale = () => activeSignal?.signal.aborted ?? true;
+      const isStale = () => signal.aborted || activeSignal?.signal !== signal;
       const restore = buttonLoading(btn);
       try {
         if (btn.dataset.act === 'view') {
-          const book = await api.get(`/world-books/${id}`);
+          const book = await api.get(`/world-books/${id}`, null, { signal });
           if (isStale()) return;
           restore();
           openBookEditor(root, book);
@@ -323,7 +329,7 @@ function openBookEditor(root, existing) {
   const isEdit = Boolean(existing);
 
   // ★ 用一份 JS 数组保存条目，这样"我们不认识的字段"能被原样带过去
-  let entries = (existing?.entries || []).map((e) => ({ ...e }));
+  const entries = (existing?.entries || []).map((e) => ({ ...e }));
 
   const m = modal({
     title: isEdit ? `世界书 · ${existing.display_name}` : '新建世界书',
@@ -378,6 +384,19 @@ function openBookEditor(root, existing) {
           </div>
         </div>
 
+        <div class="entry-tools">
+          <input type="search" id="entry-search" placeholder="查找关键词或正文" aria-label="查找世界书条目" />
+          <select id="entry-filter" aria-label="条目状态">
+            <option value="">全部条目</option><option value="on">已启用</option><option value="off">已停用</option>
+            <option value="repeat">关键词重复</option><option value="missing">正文为空</option>
+          </select>
+          <button type="button" class="btn sm sec" id="undo-entry" hidden>撤销删除</button>
+          <div class="entry-pages">
+            <button type="button" class="btn sm sec" id="entry-prev" aria-label="上一页条目">←</button>
+            <output id="entry-page"></output>
+            <button type="button" class="btn sm sec" id="entry-next" aria-label="下一页条目">→</button>
+          </div>
+        </div>
         <div id="entries-box"></div>
       </div>`,
     footHTML: `
@@ -386,15 +405,75 @@ function openBookEditor(root, existing) {
   });
 
   const box = $('#entries-box', m.root);
+  const search = $('#entry-search', m.root);
+  const filter = $('#entry-filter', m.root);
+  const undo = $('#undo-entry', m.root);
+  const prev = $('#entry-prev', m.root), next = $('#entry-next', m.root);
+  const removed = [];
+  const pageSize = 12;
+  let page = 0, timer;
+  const keys = e => (Array.isArray(e.keys) ? e.keys : []).map(k => String(k).trim().toLowerCase()).filter(Boolean);
+  function matches() {
+    const q = search.value.trim().toLowerCase();
+    const counts = new Map();
+    if (filter.value === 'repeat') {
+      for (const entry of entries) for (const key of keys(entry)) counts.set(key, (counts.get(key) || 0) + 1);
+    }
+    const ids = [];
+    entries.forEach((e, i) => {
+      if (filter.value === 'on' && e.enabled === false) return;
+      if (filter.value === 'off' && e.enabled !== false) return;
+      if (filter.value === 'missing' && String(e.content || '').trim()) return;
+      if (filter.value === 'repeat' && !keys(e).some(key => counts.get(key) > 1)) return;
+      if (q && !keys(e).some(key => key.includes(q)) && !String(e.content || '').toLowerCase().includes(q)) return;
+      ids.push(i);
+    });
+    return ids;
+  }
+
+  // 全部改动保留在原始数组；只创建当前页控件。改正文时不抢焦点，换页再重新筛选。
+  function reveal(index, field = 'keys') {
+    filter.value = search.value = '';
+    page = Math.floor(index / pageSize);
+    renderEntries();
+    box.querySelector(`[data-i="${index}"][data-k="${field}"]`)?.focus();
+  }
+  prev.onclick = () => { page--; renderEntries(); };
+  next.onclick = () => { page++; renderEntries(); };
+  search.oninput = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => { page = 0; renderEntries(); }, 150);
+  };
+  filter.onchange = () => { page = 0; renderEntries(); };
+  undo.onclick = () => {
+    if (!removed.length) return;
+    const [index, item] = removed.pop();
+    entries.splice(index, 0, item);
+    reveal(index);
+  };
+  m.signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
 
   function renderEntries() {
+    clearTimeout(timer);
+    const ids = matches();
+    const pages = Math.max(1, Math.ceil(ids.length / pageSize));
+    page = Math.min(Math.max(0, page), pages - 1);
+    prev.disabled = page === 0;
+    next.disabled = page + 1 === pages;
+    undo.hidden = !removed.length;
+    $('#entry-page', m.root).textContent = `${ids.length} 条 · ${page + 1} / ${pages}`;
     $('#entry-count', m.root).textContent = entries.length;
     if (!entries.length) {
       box.innerHTML = `<div class="empty" style="padding:26px">还没有条目。点「+ 添加条目」开始。</div>`;
       return;
     }
-    box.innerHTML = entries
-      .map((e, i) => {
+    if (!ids.length) {
+      box.innerHTML = '<div class="empty">没有匹配的条目</div>';
+      return;
+    }
+    box.innerHTML = ids.slice(page * pageSize, (page + 1) * pageSize)
+      .map(i => {
+        const e = entries[i];
         const unknownKeys = Object.keys(e).filter(
           (k) => !['keys', 'content', 'enabled', 'insertion_order', 'extensions'].includes(k),
         );
@@ -406,7 +485,7 @@ function openBookEditor(root, existing) {
           </div>
           <div class="row">
             <div style="flex:2">
-              <label class="small muted">触发关键词（英文逗号分隔）</label>
+              <label class="small muted">触发关键词（中英文逗号分隔）</label>
               <input type="text" data-k="keys" data-i="${i}"
                      value="${esc((e.keys || []).join(', '))}" placeholder="龙, 巨龙" />
             </div>
@@ -448,7 +527,7 @@ function openBookEditor(root, existing) {
     if (Number.isNaN(i) || !k) return;
     if (k === 'keys') {
       entries[i].keys = node.value
-        .split(',')
+        .split(/[,，]/)
         .map((s) => s.trim())
         .filter(Boolean);
     } else if (k === 'enabled') {
@@ -466,17 +545,14 @@ function openBookEditor(root, existing) {
   box.addEventListener('click', (e) => {
     const rm = e.target.closest('[data-remove]');
     if (!rm) return;
-    entries.splice(Number(rm.dataset.remove), 1);
+    const i = Number(rm.dataset.remove);
+    removed.push([i, entries.splice(i, 1)[0]]);
     renderEntries();
   });
 
   $('#btn-add-entry', m.root).addEventListener('click', () => {
     entries.push({ keys: [], content: '', enabled: true, insertion_order: 0, extensions: {} });
-    renderEntries();
-    // 滚到新条目并把焦点放上去
-    const last = box.querySelector('.panel:last-child');
-    last?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-    last?.querySelector('input[data-k=keys]')?.focus();
+    reveal(entries.length - 1);
   });
 
   renderEntries();
@@ -490,6 +566,7 @@ function openBookEditor(root, existing) {
       // 保存前做一次前端体检，给出比后端 422 更好懂的提示
       for (let i = 0; i < entries.length; i += 1) {
         if (!String(entries[i].content || '').trim()) {
+          reveal(i, 'content');
           toastErr(`第 ${i + 1} 条没有填设定正文（content）。每条都必须有内容。`);
           return;
         }

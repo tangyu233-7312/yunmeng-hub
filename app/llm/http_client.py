@@ -139,7 +139,7 @@ def post_with_retry(
             # 成功，或不可重试的失败 → 直接返回由调用方处理
             return response
 
-        except BaseException as exc:  # noqa: BLE001 - 需要分类处理后再抛出
+        except Exception as exc:
             if not is_retryable_exception(exc) or attempt > max_retries:
                 raise
 

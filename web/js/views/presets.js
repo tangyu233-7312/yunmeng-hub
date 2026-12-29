@@ -22,6 +22,7 @@
    ============================================================ */
 
 import { api } from 'hne/api';
+import { filterCatalog } from 'hne/workspace';
 import { icon } from 'hne/folio';
 import {
   $,
@@ -86,6 +87,8 @@ function nextController(current, parent) {
    ================================================================== */
 export async function renderPresets(root, ctx = {}) {
   activeSignal = freshViewSignal('presets', ctx.signal);
+  if (ctx.itemId && await openDetailView(root, ctx.itemId)) return;
+  if (ctx.signal?.aborted) return;
   await renderList(root, activeSignal.signal);
 }
 
@@ -104,7 +107,7 @@ async function renderList(root, signal) {
     // ★ 注意：预设列表接口返回的是**数组**（不是 {items, total} 那种分页壳，
     //   因为预设数量天然很少）。写成 `.items` 会永远是空列表且不报错 ——
     //   第一次就是这么错的：导入成功、列表却一张卡片都没有。
-    const res = await api.get(API, undefined, { timeoutMs: 20000 });
+    const res = await api.get(API, undefined, { timeoutMs: 20000, signal });
     items = Array.isArray(res) ? res : res?.items || [];
   } catch (err) {
     if (!isCurrent()) return;
@@ -190,6 +193,10 @@ async function renderList(root, signal) {
     }`,
   );
 
+  filterCatalog(root, 'presets', items, p => [p.name, p.description, p.source_filename], [
+    ['全局默认', p => p.is_active], ['有深度注入', p => p.depth_block_count > 0],
+    ['酒馆导入', p => p.source_format === 'sillytavern'], ['内置', p => p.is_builtin],
+  ]);
   bindList(root);
 }
 
@@ -296,15 +303,19 @@ function bindList(root) {
    详情（块清单 / 启停 / 排序 / 改正文 / 预览）
    ================================================================== */
 async function openDetailView(root, presetId) {
+  const signal = activeSignal.signal;
   let detail;
   try {
-    detail = await api.get(`${API}/${presetId}`);
+    detail = await api.get(`${API}/${presetId}`, null, { signal });
   } catch (err) {
+    if (signal.aborted) return;
     toastErr(err.toDisplay ? err.toDisplay() : String(err));
     return;
   }
+  if (signal.aborted) return;
   openDetail = detail;
   mountDetail(root, detail);
+  return true;
 }
 
 function mountDetail(root, detail) {

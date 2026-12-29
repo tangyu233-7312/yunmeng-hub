@@ -26,6 +26,7 @@ from __future__ import annotations
 import json
 import time
 from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -63,6 +64,7 @@ from app.narrative import retrieval as retrieval_mod
 from app.narrative import state as state_mod
 from app.narrative import summary as summary_mod
 from app.narrative import tavern_regex
+from app.narrative.game import core as game_core
 from app.narrative import translate as translate_mod
 from app.narrative import world_book_scanner
 from app.narrative.prompt_builder import PromptPlan, build_prompt
@@ -91,8 +93,8 @@ def _load_fallback_row(db: Session, row: LLMProvider) -> LLMProvider | None:
     fallback_id = getattr(row, "fallback_provider_id", None)
     if not fallback_id or fallback_id == row.id:
         return None
-    fallback = db.get(LLMProvider, fallback_id)
-    if fallback is None or fallback.user_id != row.user_id or not fallback.is_active:
+    fallback = provider_service.find_owned_provider(db, row.user_id, fallback_id)
+    if fallback is None or not fallback.is_active:
         logger.warning(
             "备用模型不可用，已忽略 | provider_id={} fallback_id={}", row.id, fallback_id
         )
@@ -122,7 +124,7 @@ def require_provider(db: Session, session: NarrativeSession) -> LLMProvider:
             },
         )
 
-    row = db.get(LLMProvider, session.llm_provider_id)
+    row = provider_service.find_owned_provider(db, session.user_id, session.llm_provider_id)
     if row is None:
         # 外键是 ON DELETE SET NULL，理论上不会走到这里；
         # 但真出现了（比如手工改库）也要给一句人话，而不是 500
@@ -151,7 +153,7 @@ def load_card_and_book(
     book = None
     if card is not None and card.world_book_id:
         book = db.get(WorldBook, card.world_book_id)
-    return card, book
+    return card, game_core.book_for_session(session, book)
 
 
 def build_request(
@@ -389,23 +391,30 @@ def prepare_turn(
       两者都没有时 preset=None，走内置装配 —— 与加这个功能之前完全一致。
     """
     provider_row = require_provider(db, session)
-    adapter = build_adapter(provider_row)
-    # ★ 备用模型：主模型失败且**尚未输出任何内容**时自动切换（见 app/llm/failover.py）。
-    #   放在这里而不是 engine 的各条路径里：包一层适配器，流式与非流式同时受益。
-    fallback_row = _load_fallback_row(db, provider_row)
-    if fallback_row is not None:
-        adapter = FailoverAdapter(
-            primary=adapter,
-            fallback=build_adapter(fallback_row),
-            primary_model=provider_row.model_name,
-            fallback_model=fallback_row.model_name,
-            primary_name=provider_row.name,
-            fallback_name=fallback_row.name,
-        )
-    # ★ 关掉「流式传输」时，包一层"整段返回"的适配器：事件序列与错误处理
-    #   仍然只有 stream_reply 那一份，前端也不用改（它只是收不到逐字效果）。
-    if not bool(getattr(provider_row, "stream_enabled", True)):
-        adapter = WholeReplyAdapter(adapter)
+    # 组装成功后由回复路径接管。中途出错（含备用模型构造失败）由此处逆序释放。
+    with ExitStack() as cleanup:
+        adapter = build_adapter(provider_row)
+        cleanup.callback(_release_client, adapter)
+        fallback_row = _load_fallback_row(db, provider_row)
+        if fallback_row is not None:
+            fallback = build_adapter(fallback_row)
+            cleanup.callback(_release_client, fallback)
+            adapter = FailoverAdapter(
+                primary=adapter, fallback=fallback,
+                primary_model=provider_row.model_name, fallback_model=fallback_row.model_name,
+                primary_name=provider_row.name, fallback_name=fallback_row.name,
+            )
+        if not provider_row.stream_enabled:
+            adapter = WholeReplyAdapter(adapter)
+        turn = _assemble_turn(db, session, history, staging, provider_row, adapter)
+        cleanup.pop_all()
+        return turn
+
+
+def _assemble_turn(
+    db: Session, session: NarrativeSession, history: list[Message], staging: bool,
+    provider_row: LLMProvider, adapter: Any,
+) -> PreparedTurn:
     card, book = load_card_and_book(db, session)
 
     # ---------------- 记忆总结：由**会话设置**决定做不做（用户要求"不强制"）----------------
@@ -420,19 +429,11 @@ def prepare_turn(
     summary_state: dict[str, Any] = {}
     if not sessions.is_pure_chat(session):
         summary_settings = summary_mod.load_settings(session)
-        # 总结可以用**单独的模型配置**（面板里可选；不选就跟着会话模型）
-        summary_adapter = adapter
-        summary_provider_id = summary_settings.get("provider_id")
-        if summary_provider_id and int(summary_provider_id) != int(provider_row.id):
-            summary_adapter = _build_summary_adapter(db, session, int(summary_provider_id), adapter)
         if summary_settings.get("enabled") and summary_settings.get("auto"):
-            summary_outcome = summary_mod.merge_block(
-                session=session,
-                adapter=summary_adapter,
-                messages=history,
-                db=db,
-                settings=summary_settings,
-            )
+            with summary_adapter(db, session, summary_settings, provider_row, borrowed=adapter) as model:
+                summary_outcome = summary_mod.merge_block(
+                    session=session, adapter=model, messages=history, db=db, settings=summary_settings,
+                )
             logger.debug(
                 "记忆总结（自动） | session_id={} merged={} 覆盖={}~{} 原因={}",
                 session.id,
@@ -476,13 +477,13 @@ def prepare_turn(
         # ★ 记忆锚点：用户手写的硬设定，固定注入（排在 世界设定 → 锚点 → 回忆 之间）。
         #   纯聊天不注入（它刻意是一条干净通道）。
         anchors_block=(
-            "" if sessions.is_pure_chat(session) else anchors_mod.render_block(session)
+            "" if sessions.is_pure_chat(session) else anchors_mod.render_block(session) + game_core.context(session)
         ),
         # ★ 翻译中间件（prompt 模式）的"输出语言"要求：纯聊天也要（它就是给通用助手的）
         translate_hint=translate_mod.prompt_hint(translate_mod.load_settings(session)),
         # ★ 插件也要在这里带上：不带的话「查看提示词」看不到正则/注入的效果，
         #   而实际请求里却有 —— 又是一次"预览与实际不一致"。
-        plugins=plugin_service.load_enabled(db, session.user_id),
+        plugins=plugin_service.load_enabled(db, session.user_id, kinds=plugin_service.PROMPT_KINDS),
         # ★ 纯聊天走通用助手装配（判据来自 kind 列，见 sessions.is_pure_chat）
         pure_chat=sessions.is_pure_chat(session),
     )
@@ -557,6 +558,8 @@ def resolve_preset(db: Session, session: NarrativeSession) -> tuple[Any, Any]:
     from app.narrative import presets as presets_mod
     from app.services import prompt_preset_service
 
+    if sessions.is_pure_chat(session):
+        return None, None
     row = prompt_preset_service.resolve_for_session(db, session)
     base = presets_mod.from_config(row.config) if row is not None else None
 
@@ -621,27 +624,42 @@ def remember_turn(
     )
 
 
-def _build_summary_adapter(db: Session, session: NarrativeSession, provider_id: int, fallback: Any) -> Any:
-    """总结用**单独的模型配置**时构造一个适配器；配置不可用时退回会话模型。
+def _release_client(adapter: Any) -> None:
+    """辅助请求和失败清理的关闭异常保留诊断，不覆盖原始异常。"""
+    if adapter is not None:
+        try:
+            adapter.close()
+        except Exception as exc:
+            logger.warning("模型连接关闭失败 | type={}", type(exc).__name__)
 
-    ★ 为什么要容错：用户可能删掉了那个配置 / 停用了它 / 没填 key。
-      总结是"锦上添花"，绝不该因为它的模型坏了就让对话发不出去。
-    """
+
+@contextmanager
+def summary_adapter(
+    db: Session, session: NarrativeSession, settings: dict, primary: LLMProvider | None = None,
+    *, borrowed: Any = None,
+) -> Iterator[Any]:
+    """自动总结可借用对话连接。手动总结只创建实际选用的客户端。"""
+    if settings.get("mode") == summary_mod.MODE_COPY:
+        yield None
+        return
+    if primary is None:
+        primary = require_provider(db, session)
+    selected = settings.get("provider_id")
+    own = None
+    if selected and int(selected) != primary.id:
+        try:
+            row = provider_service.find_owned_provider(db, session.user_id, int(selected))
+            if row is None or not row.is_active:
+                raise ValueError("配置不存在或已停用")
+            own = build_adapter(row)
+        except Exception as exc:
+            logger.warning("总结配置不可用，退回会话模型 | session_id={} type={}", session.id, type(exc).__name__)
+    if own is None and borrowed is None:
+        own = build_adapter(primary)
     try:
-        row = db.get(LLMProvider, provider_id)
-        if row is None or not row.is_active:
-            raise ValueError("配置不存在或已停用")
-        adapter = build_adapter(row)
-        logger.debug("总结将使用单独配置的模型 | session_id={} provider_id={}", session.id, provider_id)
-        return adapter
-    except Exception as exc:  # noqa: BLE001
-        logger.warning(
-            "总结模型配置不可用，已退回会话模型 | session_id={} provider_id={} err={}",
-            getattr(session, "id", None),
-            provider_id,
-            exc,
-        )
-        return fallback
+        yield own if own is not None else borrowed
+    finally:
+        _release_client(own)
 
 
 def _persist_summary(db: Session, session: NarrativeSession, context: ContextPlan) -> None:
@@ -686,7 +704,11 @@ def load_history(db: Session, session_id: int) -> list[Message]:
 
     rows = list(
         db.scalars(
-            select(Message).options(defer(Message.reasoning)).where(
+            select(Message).options(
+                defer(Message.reasoning), defer(Message.images_json),
+                defer(Message.state_meta_json), defer(Message.state_raw_json),
+                defer(Message.usage_json),
+            ).where(
                 Message.session_id == session_id
             ).order_by(Message.id)
         ).all()
@@ -704,7 +726,7 @@ def _translate_adapter(db: Session, session: NarrativeSession, provider_id: int 
     row = None
     if provider_id:
         try:
-            candidate = db.get(LLMProvider, provider_id)
+            candidate = provider_service.find_owned_provider(db, session.user_id, provider_id)
             if candidate is not None and candidate.is_active:
                 row = candidate
             else:
@@ -723,6 +745,16 @@ def _translate_adapter(db: Session, session: NarrativeSession, provider_id: int 
         return None
 
 
+def _run_translation(adapter, text, settings, direction):
+    """输入、输出和手动翻译共用的调用边界，失败时也归还连接。"""
+    try:
+        return translate_mod.run(
+            text, settings, direction=direction, adapter=adapter, provider_id=settings.get("provider_id"),
+        )
+    finally:
+        _release_client(adapter)
+
+
 def _translate_input(
     db: Session, session: NarrativeSession, text: str, notes: list[str] | None
 ) -> tuple[str, translate_mod.TranslationOutcome | None]:
@@ -736,18 +768,7 @@ def _translate_input(
     if not translate_mod.uses_model(settings, translate_mod.DIRECTION_INPUT):
         return text, None
     adapter = _translate_adapter(db, session, settings.get("provider_id"))
-    outcome = translate_mod.run(
-        text,
-        settings,
-        direction=translate_mod.DIRECTION_INPUT,
-        adapter=adapter,
-        provider_id=settings.get("provider_id"),
-    )
-    if adapter is not None:
-        try:
-            adapter.close()
-        except Exception:  # noqa: BLE001
-            pass
+    outcome = _run_translation(adapter, text, settings, translate_mod.DIRECTION_INPUT)
     if not outcome.ok:
         # 跳过（已经是目标语言 / 太长）不打扰用户；真失败才说一句
         if outcome.error and notes is not None:
@@ -788,7 +809,7 @@ def save_user_message(db: Session, session: NarrativeSession, content: str, *, r
 
     rolls: list = []
     rolls_json: str | None = None
-    spec = plugin_runtime.dice_spec(plugin_service.load_enabled(db, session.user_id))
+    spec = plugin_runtime.dice_spec(plugin_service.load_enabled(db, session.user_id, kinds=("dice",)))
     if spec is not None:
         rolls = dice_mod.scan_commands(text, spec)
         rolls_json = dice_mod.dumps(
@@ -881,19 +902,7 @@ def translate_one(
     adapter = _translate_adapter(db, session, provider_id)
     if adapter is None:
         return None, "没有可用的模型配置，这次没有翻译。"
-    try:
-        outcome = translate_mod.run(
-            body,
-            run_settings,
-            direction=translate_mod.DIRECTION_REPLY,
-            adapter=adapter,
-            provider_id=provider_id,
-        )
-    finally:
-        try:
-            adapter.close()
-        except Exception:  # noqa: BLE001 - 关不掉不影响结果
-            pass
+    outcome = _run_translation(adapter, body, run_settings, translate_mod.DIRECTION_REPLY)
 
     if not outcome.ok:
         reason = outcome.error or outcome.skipped or "未知原因"
@@ -932,18 +941,7 @@ def translate_reply(
     if not translate_mod.uses_model(settings, translate_mod.DIRECTION_REPLY):
         return None
     adapter = _translate_adapter(db, session, settings.get("provider_id"))
-    outcome = translate_mod.run(
-        message.content,
-        settings,
-        direction=translate_mod.DIRECTION_REPLY,
-        adapter=adapter,
-        provider_id=settings.get("provider_id"),
-    )
-    if adapter is not None:
-        try:
-            adapter.close()
-        except Exception:  # noqa: BLE001
-            pass
+    outcome = _run_translation(adapter, message.content, settings, translate_mod.DIRECTION_REPLY)
     if not outcome.ok:
         if outcome.error and notes is not None:
             notes.append(
@@ -1057,7 +1055,7 @@ def save_assistant_reply(
         if notes is not None:
             notes.extend(state_notes)
 
-    dice_spec = plugin_runtime.dice_spec(plugin_service.load_enabled(db, session.user_id))
+    dice_spec = plugin_runtime.dice_spec(plugin_service.load_enabled(db, session.user_id, kinds=("dice",)))
     content, dice_rolls = dice_mod.resolve_model_rolls(content, dice_spec)
     # ★ 生图标签无论插件是否启用都要剥掉（与 <roll> 同一条纪律）：
     #   绝不能让用户看到 <hne-image>…</hne-image> 这种原始协议文本。
@@ -1245,12 +1243,6 @@ def stream_reply(
     adapter = turn.adapter
     started = time.perf_counter()
 
-    yield "meta", {
-        **turn.to_meta(),
-        "model_name": turn.provider_row.model_name,
-        "provider_name": turn.provider_row.name,
-    }
-
     buffer: list[str] = []
     reasoning: list[str] = []
     usage: TokenUsage | None = None
@@ -1258,6 +1250,11 @@ def stream_reply(
     notes: list[str] = []
 
     try:
+        yield "meta", {
+            **turn.to_meta(),
+            "model_name": turn.provider_row.model_name,
+            "provider_name": turn.provider_row.name,
+        }
         for chunk in adapter.stream_chat(build_request(adapter=adapter, plan=turn.context)):
             if chunk.notes:
                 # 适配层改动过用户参数时必须回报（红线：拒绝静默降级）
@@ -1459,8 +1456,10 @@ def should_store_reasoning(db: Session, session: NarrativeSession) -> bool:
     provider_id = getattr(session, "llm_provider_id", None)
     if provider_id is None:
         return True
-    row = db.get(LLMProvider, provider_id)
-    return bool(getattr(row, "store_reasoning", True))
+    stored = db.scalar(select(LLMProvider.store_reasoning).where(
+        LLMProvider.user_id == session.user_id, LLMProvider.id == provider_id
+    ))
+    return True if stored is None else bool(stored)
 
 
 def _interrupted_reasoning(reasoning_text: str) -> str | None:

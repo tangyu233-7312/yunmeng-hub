@@ -69,7 +69,55 @@ def _clean_str_list(
     return result
 
 
-class CharacterCardCreate(BaseModel):
+class _CharacterCardInput(BaseModel):
+    """创建与部分更新共享清洗规则，是否允许空值由各自的字段声明决定。"""
+
+    @field_validator("name", check_fields=False)
+    @classmethod
+    def _strip_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = value.strip()
+        if not value:
+            raise ValueError("角色名不能为空")
+        return value
+
+    @field_validator(
+        "avatar_url",
+        "description",
+        "personality",
+        "background",
+        "speaking_style",
+        "scenario",
+        "example_dialogue",
+        "greeting",
+        "system_prompt",
+        "post_history_instructions",
+        check_fields=False,
+    )
+    @classmethod
+    def _clean_text_fields(cls, value: str | None) -> str | None:
+        return clean_text(value)
+
+    @field_validator("tags", check_fields=False)
+    @classmethod
+    def _validate_tags(cls, value: list[str] | None) -> list[str] | None:
+        return _clean_str_list(
+            value, max_count=MAX_TAG_COUNT, max_length=MAX_TAG_LENGTH, field_label="标签"
+        )
+
+    @field_validator("alternate_greetings", check_fields=False)
+    @classmethod
+    def _validate_greetings(cls, value: list[str] | None) -> list[str] | None:
+        return _clean_str_list(
+            value,
+            max_count=MAX_GREETING_COUNT,
+            max_length=MAX_GREETING_LENGTH,
+            field_label="备选开场白",
+        )
+
+
+class CharacterCardCreate(_CharacterCardInput):
     """新建角色卡。
 
     除 name 外全部可选 —— 鼓励用户先把卡建出来再慢慢完善，
@@ -123,50 +171,8 @@ class CharacterCardCreate(BaseModel):
         "详见 app/narrative/state_schema.py",
     )
 
-    # ---------------- 校验器 ----------------
-    @field_validator("name")
-    @classmethod
-    def _strip_name(cls, value: str) -> str:
-        value = value.strip()
-        if not value:
-            raise ValueError("角色名不能为空")
-        return value
 
-    @field_validator(
-        "avatar_url",
-        "description",
-        "personality",
-        "background",
-        "speaking_style",
-        "scenario",
-        "example_dialogue",
-        "greeting",
-        "system_prompt",
-        "post_history_instructions",
-    )
-    @classmethod
-    def _clean_text_fields(cls, value: str | None) -> str | None:
-        return clean_text(value)
-
-    @field_validator("tags")
-    @classmethod
-    def _validate_tags(cls, value: list[str]) -> list[str]:
-        return _clean_str_list(
-            value, max_count=MAX_TAG_COUNT, max_length=MAX_TAG_LENGTH, field_label="标签"
-        ) or []
-
-    @field_validator("alternate_greetings")
-    @classmethod
-    def _validate_greetings(cls, value: list[str]) -> list[str]:
-        return _clean_str_list(
-            value,
-            max_count=MAX_GREETING_COUNT,
-            max_length=MAX_GREETING_LENGTH,
-            field_label="备选开场白",
-        ) or []
-
-
-class CharacterCardUpdate(BaseModel):
+class CharacterCardUpdate(_CharacterCardInput):
     """更新角色卡（PATCH 语义：只提交需要改的字段）。
 
     ==================== 怎么把一个字段「清空」？====================
@@ -205,49 +211,6 @@ class CharacterCardUpdate(BaseModel):
     #: 扩展命名空间；传 null = 清空（此时卡就不再声明状态栏格式）
     extensions: dict[str, Any] | None = None
 
-    @field_validator("name")
-    @classmethod
-    def _strip_name(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        value = value.strip()
-        if not value:
-            raise ValueError("角色名不能为空")
-        return value
-
-    @field_validator(
-        "avatar_url",
-        "description",
-        "personality",
-        "background",
-        "speaking_style",
-        "scenario",
-        "example_dialogue",
-        "greeting",
-        "system_prompt",
-        "post_history_instructions",
-    )
-    @classmethod
-    def _clean_text_fields(cls, value: str | None) -> str | None:
-        return clean_text(value)
-
-    @field_validator("tags")
-    @classmethod
-    def _validate_tags(cls, value: list[str] | None) -> list[str] | None:
-        return _clean_str_list(
-            value, max_count=MAX_TAG_COUNT, max_length=MAX_TAG_LENGTH, field_label="标签"
-        )
-
-    @field_validator("alternate_greetings")
-    @classmethod
-    def _validate_greetings(cls, value: list[str] | None) -> list[str] | None:
-        return _clean_str_list(
-            value,
-            max_count=MAX_GREETING_COUNT,
-            max_length=MAX_GREETING_LENGTH,
-            field_label="备选开场白",
-        )
-
 
 class CharacterCardBrief(BaseModel):
     """角色卡（列表项，精简版）。
@@ -281,6 +244,7 @@ class CharacterCardBrief(BaseModel):
     session_count: int = 0
 
     #: 是否有开场白（列表上显示一个小标记）
+    game_enabled: bool = False
     has_greeting: bool = False
     #: 开场白摘要（截断到 120 字）
     greeting_preview: str | None = None

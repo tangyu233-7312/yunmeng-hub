@@ -78,16 +78,20 @@ def list_providers(db: Session, user_id: int) -> list[LLMProvider]:
     return list(db.scalars(statement).all())
 
 
+def find_owned_provider(db: Session, user_id: int, provider_id: int) -> LLMProvider | None:
+    """存档或辅助配置中的引用也按所有者解析，失效时由调用方决定降级方式。"""
+    return db.scalar(select(LLMProvider).where(
+        LLMProvider.id == provider_id, LLMProvider.user_id == user_id
+    ))
+
+
 def get_owned_provider(db: Session, user_id: int, provider_id: int) -> LLMProvider:
     """按 ID 取配置，**并且必须属于该用户**。
 
     ★ 查不到时返回 404 而不是 403：这样不会泄露「这个 ID 是否存在」，
       避免攻击者通过状态码差异枚举出别人的配置 ID。
     """
-    statement = select(LLMProvider).where(
-        LLMProvider.id == provider_id, LLMProvider.user_id == user_id
-    )
-    row = db.scalar(statement)
+    row = find_owned_provider(db, user_id, provider_id)
     if row is None:
         raise NotFoundError(
             "模型配置不存在", detail={"provider_id": provider_id}

@@ -30,7 +30,7 @@ from __future__ import annotations
 from typing import Literal
 
 from fastapi import APIRouter, File, Form, Query, UploadFile, status
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.api.deps import CurrentUser, DbSession
 from app.db.models import CharacterCard
@@ -181,6 +181,7 @@ def list_cards(
     ),
     q: str | None = Query(default=None, max_length=100, description="按名字或简介搜索"),
     tag: str | None = Query(default=None, max_length=50, description="按标签筛选"),
+    games_only: bool = Query(default=False,description="只列出启用游戏规则的角色卡"),
     sort: Literal["recent", "created", "name"] = Query(
         default="recent", description="排序：recent 最近更新 / created 最近创建 / name 名称"
     ),
@@ -199,6 +200,7 @@ def list_cards(
         scope=scope,
         q=q,
         tag=tag,
+        games_only=games_only,
         sort=sort,
         limit=limit,
         offset=offset,
@@ -210,10 +212,12 @@ def list_cards(
     book_ids = {row.world_book_id for row in rows if row.world_book_id}
     book_names: dict[int, str] = {}
     if book_ids:
-        books = db.scalars(
-            select(WorldBook).where(WorldBook.id.in_(book_ids))
-        ).all()
-        book_names = world_book_service.serialize_name_map(list(books))
+        count_entries = func.json_array_length if db.get_bind().dialect.name == "sqlite" else func.json_length
+        books = db.execute(
+            select(WorldBook.id, WorldBook.name, count_entries(WorldBook.entries))
+            .where(WorldBook.id.in_(book_ids))
+        )
+        book_names = {key: world_book_service.display_name_for(name, n or 0) for key, name, n in books}
 
     items = [
         CharacterCardBrief.model_validate(

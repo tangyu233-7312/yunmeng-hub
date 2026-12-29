@@ -19,7 +19,7 @@
 
 import { api, session as authSession } from 'hne/api';
 import { icon, tone, portrait } from 'hne/folio';
-import { createSessionProvider } from 'hne/providers';
+import { bindHomePins, searchOptions } from 'hne/workspace';
 import { consumeStream, drafts, exportStory, detailPage, findMessages } from 'hne/chat-tools';
 import { StreamTextBuffer, ReasoningBuffer } from 'hne/stream-buffer';
 import {
@@ -48,6 +48,8 @@ const streamBuffers = new WeakMap();
 const thoughts = new WeakMap();
 let navigation = 0;
 let listRevision = 0;
+let listRequest;
+let homeController;
 let pageRequest;
 let listItems = [];
 let reloadRevision = 0;
@@ -86,31 +88,9 @@ const state = {
 /** 当前导航批次的信号（切页时 abort） */
 let activeSignal = null;
 
-/**
- * 显示层美化的结果缓存：消息 id → { html, raw, reasoning_html, raw_reasoning, note }。
- *
- * ★ 为什么要缓存：用户要的是"**默认**就美化"，但美化结果动辄几十 KB
- *   （实测那条 1,669 字符的消息美化后 31,978 字符，其中一半是脚本内联的
- *   固定 <style> 模板）。所以：
- *     · 一次批量请求拿回**整条会话**的结果（不是每条一个往返）；
- *     · 结果留在内存里，来回切"原文/美化"不再发请求；
- *     · **只缓存后端说"真的变了"的那些**（没有协议标签的消息压根不在里面），
- *       所以它不会随会话长度无上限地涨。
- *   ★ 切会话要清空（见 openSession）：否则会把上一个会话的 HTML 画到新会话上。
- *   ★ 不落库：缓存只是"这一次看的方式"，数据库里永远是模型原话。
- */
-let regexViewCache = new Map();
-
-/**
- * 用户**明确**点过「原文」的消息 id。
- *
- * ★ 为什么需要记住它：`silentReload` 每一轮都会重建整个面板，然后
- *   `autoBeautify` 会把能美化的都重新画上 —— 如果这里不记，
- *   用户点过的「原文」会在下一轮回复到达时**自己变回美化**，
- *   看起来就像"这个开关按不住"。
- * ★ 切会话时清空（那是另一个会话的选择）。
- */
-let regexViewRawChoice = new Set();
+// 缓存跟随气泡释放。原文选择在同一会话的静默刷新期间保留。
+const regexViewCache = new WeakMap();
+const regexViewRawChoice = new Set();
 
 /** 正在进行的流式请求控制器，用于「停止生成」 */
 let streamController = null;
@@ -137,17 +117,22 @@ export async function renderChat(root, ctx = {}) {
     state.sessionId = null;
     state.detail = null;
   }
-  if (ctx.sessionId || ctx.home) state.status = 'active';
+  if (ctx.sessionId || ctx.home) state.status = ctx.archived ? 'archived' : 'active';
   mount(root, shell());
   $$('#chat-status button', root).forEach(b => b.classList.toggle('active', b.dataset.status === state.status));
   bindStatic(root, signal);
+  if (ctx.sessionId) {
+    // 快找可指向已归档或折叠的分支。详情与侧栏互不依赖。
+    await Promise.all([openSession(root, Number(ctx.sessionId), signal), refreshSessions(root, signal)]);
+    return;
+  }
 
   const startedAt = navigation;
   const known = await refreshSessions(root, signal);
   if (startedAt !== navigation || signal.aborted) return;
 
   // 优先打开 URL 里指定的会话（从会话列表跳转过来时用），否则沿用上次的
-  const wanted = Number(ctx.sessionId || state.sessionId || 0);
+  const wanted = Number(state.sessionId || 0);
   if (wanted) {
     if (sessionIsGone(known, wanted)) {
       state.sessionId = null;
@@ -193,24 +178,29 @@ function welcome(root, recent) {
           <svg viewBox="0 0 64 16" width="64" height="16" fill="none" stroke="currentColor" aria-hidden="true">
             <path d="M1 8h27m13 0h22M34 2l3 6-3 6-3-6Z"/><circle cx="3" cy="8" r="2"/>
           </svg>
-          ${resume ? '最近阅读' : '叙事会话'}
+          ${resume ? (recent.game_enabled ? '最近的旅程' : '最近阅读') : '叙事会话'}
         </div>
         <h2>${resume ? esc(recent.title) : '从这里，进入故事'}</h2>
         ${resume ? `<div class="story-byline">${esc(recent.character_card?.name || '纯聊天')}<i></i>${recent.round_count ?? 0} 轮</div>` : ''}
-        <p>${resume ? esc(recent.last_message_preview || '从上次停下的地方继续。') : '挑选一个角色，写下你的第一句对白。'}</p>
+        <p class="${resume ? 'last-preview' : ''}">${resume ? esc(recent.game_enabled ? '旅途进度已保留。' : recent.last_message_preview || '从上次停下的地方继续。') : '挑选一个角色，写下你的第一句对白。'}</p>
         <div class="story-foot">
           <button class="btn" data-act="${resume ? 'resume' : 'new-story'}" data-id="${resume ? recent.id : ''}">
-            ${resume ? '继续阅读' : '新建会话'}${icon('arrow', 19)}
+            ${resume ? (recent.game_enabled ? '继续游戏' : '继续阅读') : '新建会话'}${icon('arrow', 19)}
           </button>
           ${resume ? '' : `<button class="btn sec" data-act="new-pure">纯聊天</button>`}
+          <button class="btn sec" data-find-all>${icon('search')}全局查找</button>
         </div>
       </div>
+      <div class="home-pins"></div>
       <div class="shortcuts">
         <button data-jump="cards">${icon('cards', 21)}角色卡</button>
         <button data-jump="books">${icon('books', 21)}世界书</button>
         <button data-jump="providers">${icon('providers', 21)}模型配置</button>
       </div>
     </div>`;
+  homeController?.abort();
+  homeController = new AbortController();
+  bindHomePins($('.home-pins', main), AbortSignal.any([homeController.signal, activeSignal]));
 }
 
 function shell() {
@@ -389,6 +379,7 @@ function bindStatic(root, signal) {
   let searchTimer;
   $('#session-search', root).addEventListener('input', () => {
     clearTimeout(searchTimer);
+    listRequest?.abort();
     listRevision++;
     searchTimer = setTimeout(() => refreshSessions(root, signal), 180);
   }, { signal });
@@ -459,7 +450,12 @@ function bindStatic(root, signal) {
       if (!btn) return;
       const act = btn.dataset.act;
 
-      if (act === 'resume') return openSession(root, Number(btn.dataset.id), signal);
+      if (act === 'resume') {
+        if(listItems.find(item=>item.id===Number(btn.dataset.id))?.game_enabled){
+          try { sessionStorage.removeItem('hne.game.read.'+btn.dataset.id); } catch {}
+        }
+        return openSession(root, Number(btn.dataset.id), signal);
+      }
       if (act === 'new-pure') return $('#btn-pure-chat', root).click();
       if (act === 'new-story') return $('#btn-new-session', root).click();
       if (act === 'reading') return $('#btn-reading').click();
@@ -839,12 +835,15 @@ async function refreshSessions(root, signal = activeSignal, append = false) {
   const box = $('#session-list', root);
   if (!box || signal?.aborted) return null;
   const rev = ++listRevision;
+  listRequest?.abort();
+  listRequest = new AbortController();
+  const request = signal ? AbortSignal.any([signal, listRequest.signal]) : listRequest.signal;
   const q = $('#session-search', root)?.value.trim() || '';
   let page;
   try {
     page = await api.get('/narrative/sessions', {
       status: state.status, q, limit: 50, offset: append ? listItems.length : 0,
-    }, { signal });
+    }, { signal: request });
   } catch (err) {
     if (signal?.aborted || rev !== listRevision) return null;
     if (append) toastErr(err.toDisplay());
@@ -852,9 +851,10 @@ async function refreshSessions(root, signal = activeSignal, append = false) {
     return null;
   }
   if (signal?.aborted || rev !== listRevision) return null;
-  listItems = append
-    ? [...new Map([...listItems, ...page.items].map(item => [item.id, item])).values()]
-    : page.items;
+  const seen = append ? new Set(listItems.map(item => item.id)) : null;
+  const added = seen ? page.items.filter(item => !seen.has(item.id)) : page.items;
+  if (append) listItems.push(...added);
+  else listItems = added;
   if (!append && !q && !state.sessionId) welcome(root, listItems[0]);
   if (!listItems.length && q) {
     box.innerHTML = '<div class="empty">没有匹配的会话</div>';
@@ -868,7 +868,7 @@ async function refreshSessions(root, signal = activeSignal, append = false) {
     return new Set();
   }
 
-  box.innerHTML = listItems
+  const markup = added
     .map(
       (s) => `
       <div class="session-item ${s.id === state.sessionId ? 'active' : ''}" data-id="${s.id}" data-tone="${tone(s.character_card?.name || s.title)}">
@@ -878,14 +878,14 @@ async function refreshSessions(root, signal = activeSignal, append = false) {
           <span class="si-title" title="${esc(s.title)}">${esc(s.title)}</span>
         </div>
         <div class="si-preview">${
-          s.last_message_preview
+          s.game_enabled ? '游戏存档 · '+esc(s.character_card?.name || s.title) : s.last_message_preview
             ? `${s.last_message_role === 'user' ? '我：' : ''}${esc(s.last_message_preview)}`
             : '<span class="faint">（还没有消息）</span>'
         }</div>
         <div class="si-meta">
           <!-- ★ 显示**轮次**而不是消息条数（用户 2026-10-13 要求：一问一答算一轮）。
                条数对用户没有意义，"聊了几轮"才是他心里的进度。 -->
-          <span>${s.round_count ?? 0} 轮</span>
+          <span>${s.game_enabled ? '本地可玩' : (s.round_count ?? 0)+' 轮'}</span>
           ${
             // ★ 只显示**有几条世界线**，不显示「主线 / 平行线」（用户 2026-10-13 的要求：
             //   "别让用户还要注意是主线还是平行"）。切换与删除都在会话上方的切换器里。
@@ -908,7 +908,11 @@ async function refreshSessions(root, signal = activeSignal, append = false) {
       </div>`,
     )
     .join('');
-  if (listItems.length < page.total) {
+  if (append) {
+    box.querySelector('[data-more-sessions]')?.remove();
+    box.insertAdjacentHTML('beforeend', markup);
+  } else box.innerHTML = markup;
+  if (listItems.length < page.total && added.length) {
     box.insertAdjacentHTML('beforeend', `<button class="btn sec sm" data-more-sessions>加载更多（${listItems.length} / ${page.total}）</button>`);
   }
   // 分页、标题过滤和分支折叠都可能导致会话不在当前列表。
@@ -921,6 +925,7 @@ async function refreshSessions(root, signal = activeSignal, append = false) {
    ================================================================== */
 async function openSession(root, id, signal) {
   if (!id || signal?.aborted) return;
+  homeController?.abort();
   window.dispatchEvent(new Event('hne-close-drawer'));
   invalidateView();
   const revision = navigation;
@@ -956,8 +961,7 @@ async function openSession(root, id, signal) {
   state.detail = detail;
   // ★ 换了会话：清掉上一个会话的"美化结果"与"用户选过看原文"的记录。
   //   不清的话缓存会一直涨，用户的"看原文"选择也会串到别的会话上。
-  regexViewCache = new Map();
-  regexViewRawChoice = new Set();
+  regexViewRawChoice.clear();
   // 换了会话，上一轮的用量就不该继续显示（否则会让人以为这个会话花过这些 token）
   state.usage = null;
   // ★ 这一轮可能正在**后台**写（用户切走过，服务端继续写完了）：把它当"正在流式"来看待，
@@ -1132,21 +1136,8 @@ function messageActions(m, opts = {}) {
         `title="删掉这句话以及它之后的全部内容">${icon('back',14)}撤回</button>`,
     );
   } else if (m.role === 'assistant') {
-    // ★ 预设美化（酒馆正则的显示层）：**默认就美化**，这个按钮只是"逐条切回原文/再美化"。
-    //   用户的原话："如果有美化，应该默认美化，而不是让用户每次都要去点美化按钮"。
-    //   只有在**生效预设确实带显示层正则**时才给入口 —— 规则由后端算
-    //   （state.detail.regex_view.display_count），前端只读，规则只有一份；
-    //   否则会出现"按钮点了没反应"（后端没脚本可跑）。
     if (state.detail?.regex_view?.display_count > 0) {
-      const beautified = regexViewCache.has(Number(m.id));
-      buttons.push(
-        `<button class="btn link small" data-act="regex-view" ` +
-          `title="${
-            beautified
-              ? '切回模型原话（美化只改显示，不改数据）'
-              : '按提示词预设自带的显示层正则渲染这条消息（酒馆的「美化」：状态栏 / 选项框 / 思考折叠）'
-          }">${beautified ? '📄 原文' : '✨ 美化'}</button>`,
-      );
+      buttons.push(`<button class="btn link small" data-act="regex-view" title="按预设美化正文">${icon('eye', 14)}美化</button>`);
     }
     buttons.push(
       `<button class="btn link small" data-act="regen" ` +
@@ -1279,6 +1270,7 @@ async function loadEarlier(root, btn) {
     else btn.remove();
     hydrateRichMessages(root);
     box.scrollTop = top + box.scrollHeight - oldHeight;
+    if (page.items.length) autoBeautify(root, page.items, first);
   } catch (err) {
     restore();
     if (err.name !== 'AbortError') toastErr(err.message);
@@ -1453,7 +1445,7 @@ function translationChipHTML(m) {
   if (t.used_model && t.tokens) parts.push(`${t.tokens} token`);
   if (!t.used_model) parts.push('未调用模型');
   if (t.error) parts.push(`失败：${esc(t.error)}`);
-  const toggle = altText(m)
+  const toggle = altTextAttrs(m)
     ? `<button class="btn link small" data-act="toggle-translation">看看另一份</button>`
     : '';
   return `<div class="msg-trans">🌐 ${parts.join(' · ')}${toggle}</div>`;
@@ -1465,6 +1457,10 @@ function toggleTranslation(btn) {
   const body = bubble?.querySelector('.msg-body');
   const alt = bubble?.dataset.altText;
   if (!body || !alt) return;
+  if (body.dataset.regexView === '1') {
+    unpaintRegexView(bubble);
+    syncRegexViewButton(bubble);
+  }
   // ★ 富文本（HTML 卡片 / 分段渲染）消息不参与切换：换 textContent 会把
   //   挂好的分段和 iframe 一起毁掉，用户就再也看不到卡片了。
   //   （与 finishBubble 里富文本不做译文覆盖的判断保持一致。）
@@ -1573,12 +1569,11 @@ function summaryBannerHTML(detail) {
   if (!info || !info.enabled || !info.due || info.auto || state.summaryDismissed) return '';
   if (info.remind === false) return '';
   const cost = Number(info.cost_tokens || 0);
-  const costText = cost > 0 ? `预计约 ${cost} token（用你的模型配置计费）` : '这个模式不调用模型，0 消耗';
+  const costText = cost > 0 ? `预计消耗 ${cost} token，按模型服务商计费` : '本地整理，不调用模型';
   return `<div class="alert info" id="summary-banner" style="display:flex;align-items:center;gap:10px">
     <span style="flex:1">
-      🧠 已经积累 <strong>${esc(String(info.pending ?? info.rounds))} 轮</strong>没总结了
-      （第 ${esc(String(info.from_round))}~${esc(String(info.to_round))} 轮）。
-      ${esc(costText)} —— 不总结也完全不影响继续聊。
+      <strong>第 ${esc(String(info.from_round))}–${esc(String(info.to_round))} 轮</strong>可整理为摘要。
+      ${esc(costText)}。
     </span>
     <button class="btn sm" data-act="summary-run">立即总结</button>
     <button class="btn sec sm" data-act="summary-later">稍后</button>
@@ -1683,7 +1678,7 @@ function branchBarHTML(detail) {
   //   "关掉之后入口消失、用户以为功能没了"这一点上添乱）。
   //   两条线都在的时候，能做的只有三件事：切过去、改名、删掉一条。
   return `<div class="branch-bar" id="branch-bar">
-    <span class="branch-label">🌿 世界线</span>
+    <span class="branch-label">${icon('branch',15)} 世界线</span>
     <div class="branch-tabs">${tabs}</div>
     <span class="small faint" style="flex:1">
       ${b.can_branch
@@ -2578,6 +2573,7 @@ function renderChatPanel(root, detail, previous = null) {
         <div class="small faint token-stats" id="token-stats">${tokenStatsHTML(null, detail)}</div>
       </div>
       <div class="chat-head-actions">
+        ${detail.game_enabled ? '<button type="button" class="btn sm" id="game-enter">进入游戏</button>' : ''}
         <button class="btn sec sm focus-toggle" data-act="focus" title="专注阅读，按 Esc 退出" aria-label="专注阅读" aria-pressed="${document.body.classList.contains('reading-only')}">${icon('focus')}${icon('exitFocus')}</button>
         <button class="btn sec sm" data-act="reading" title="字体与配色" aria-label="字体与配色">Aa</button>
         <button class="btn sec sm" data-act="find" title="查找会话原文" aria-label="查找会话原文">${icon('search',18)}</button>
@@ -2668,6 +2664,20 @@ function renderChatPanel(root, detail, previous = null) {
     slot.prepend(content);
   }
   main.replaceChildren(frame.content);
+  if (detail.game_enabled) {
+    const entry = $('#game-enter', main);
+    entry.disabled = true;
+    import('hne/game').then(({ mountGame }) => {
+      if (!entry.isConnected) return;
+      entry.disabled = false;
+      mountGame(main, detail);
+    }).catch(() => {
+      if (!entry.isConnected) return;
+      entry.textContent = '游戏加载失败，点击重试';
+      entry.disabled = false;
+      entry.onclick = () => openSession(root, detail.id, activeSignal);
+    });
+  }
   const composer = $('#composer-input', root);
   composer.dataset.draftKey = drafts.key(detail);
   composer.value = drafts.read(composer.dataset.draftKey)?.text ?? '';
@@ -3000,182 +3010,112 @@ function clearTranslating(bubble) {
   bubble.querySelector('.tr-hint')?.remove();
 }
 
-/**
- * 逐条翻译：把**这一条**消息译成面板里设定的目标语言（开场白也可以）。
- *
- * ★ 不走 autoReload、只改这一条气泡：整页重渲染会 abort 当前 view signal，
- *   把用户正在看的滚动位置和展开状态全打断（本项目的已知坑）。
- * ★ 后端会把"跳过/失败"的原因放在响应壳的 message 里（例如"这条看起来已经是简体中文"），
- *   这里必须如实弹出来 —— 点了没反应是最糟的体验。
- * ★ 两份文本都留在 DOM 里（`dataset.altText`），切换仍是纯前端。
- */
-
-/* ==================================================================
-   预设美化（酒馆正则的显示层）：**默认就美化**
-   ==================================================================
-   用户的明确要求："如果有美化，应该默认美化，而不是让用户每次都要去点
-   美化按钮（加了美化不就为了看吗）"。所以这里的主体是 `autoBeautify()`：
-   打开会话就自动把该美化的消息画出来，按钮退化成"这一条切回原文"。
-
-   ★ 为什么是**一次批量**请求：逐条点 = 每条一个往返，长会话几十上百次。
-     后端 `GET /sessions/{id}/regex-view` 一次算完，而且**只回真的变了的**
-     （实测同一条会话 4 条 assistant 里有 3 条美化前后逐字节相同 ——
-     没有协议标签的消息没必要传一遍）。
-   ★ 为什么结果要缓存：来回切"原文/美化"不该反复请求。
-   ★ 渲染走 mountRich：它在**无 allow-scripts 的 iframe** 里画，且先过
-     sanitizeHtml 白名单 —— 预设里带 <script> 也不会执行（红线延续）。
-   ================================================================== */
-
-/** 把整条会话的美化结果取回来并填进缓存（不画）。 */
-async function loadRegexView(sessionId) {
-  const envelope = await api.getRaw(`/narrative/sessions/${sessionId}/regex-view`);
-  const data = envelope?.data || {};
-  const items = Array.isArray(data.items) ? data.items : [];
-  // ★ 换了会话就把旧缓存丢掉，否则会把上一个会话的卡片画到这个会话上
-  regexViewCache = new Map();
-  for (const item of items) {
-    const mid = Number(item.message_id);
-    if (mid) regexViewCache.set(mid, item);
-  }
-  return { count: items.length, message: envelope?.message || '' };
-}
-
-/**
- * 把一条消息画成"美化后的样子"。
- *
- * ★ `keepProseLineBreaks` 必须开：预设美化出来的正文是**裸换行**分段
- *   （没有 `<p>`/`<br>`），而 iframe 默认会把换行折叠成空格 ——
- *   不开这项，正文就会挤成一坨（真实反馈："文字排版变得十分难看，没有分段"）。
- *   详见 `ui.js::proseNewlinesToBreaks`。
- */
+// 默认美化当前页。数据以原文为准，切换显示不请求模型、不修改消息。
 function paintRegexView(bubble, item) {
-  const body = bubble?.querySelector('.msg-body');
-  if (!body || !item) return false;
-  const html = String(item.html || '');
-  if (!html) return false;
+  const body = bubble.querySelector('.msg-body');
+  if (!body || !item?.html) return;
+  if (body.dataset.regexView === '1' && regexViewCache.get(bubble)?.html === item.html) return;
+  // 切到译文时保留译文，不允许迟到的显示层结果覆盖它。
+  if (bubble.dataset.showing === 'translation') return;
   body.dataset.regexView = '1';
-  // 记住原文，供"切回原文"用（数据库里本来就是原文，这里只是本地还原）
-  bubble.dataset.regexRaw = String(item.raw || body.textContent || '');
-  mountRich(body, html, {
+  body.dataset.rawContent = item.raw;
+  body.dataset.richMounted = '1';
+  mountRich(body, item.html, {
     char: state.detail?.character_card?.name || '',
     user: authSession.user?.username || '',
     keepProseLineBreaks: true,
   });
-  return true;
 }
 
-/** 把一条消息还原成"纯文本的原文"。 */
 function unpaintRegexView(bubble) {
-  const body = bubble?.querySelector('.msg-body');
-  if (!body) return;
-  body.dataset.regexView = '';
-  body.dataset.richMounted = '';
-  // 整体重置 innerHTML 比逐个删干净：mountRich 会在 body 里建 iframe/分段控件，
-  // 漏删一个就会留下半截卡片。
-  body.innerHTML = esc(bubble.dataset.regexRaw ?? '');
+  const body = bubble.querySelector('.msg-body');
+  if (body?.dataset.regexView !== '1') return;
+  body.textContent = body.dataset.rawContent ?? '';
+  delete body.dataset.regexView;
+  delete body.dataset.rawContent;
+  delete body.dataset.richMounted;
 }
 
-/** 把按钮的文字/提示同步成当前状态（切回原文 / 再美化）。 */
 function syncRegexViewButton(bubble) {
-  const btn = bubble?.querySelector('[data-act="regex-view"]');
+  const btn = bubble.querySelector('[data-act="regex-view"]');
   if (!btn) return;
-  const beautified = bubble.querySelector('.msg-body')?.dataset.regexView === '1';
-  btn.textContent = beautified ? '📄 原文' : '✨ 美化';
-  btn.title = beautified
-    ? '切回模型原话（美化只改显示，不改数据）'
-    : '按提示词预设自带的显示层正则渲染这条消息（酒馆的「美化」）';
+  const shown = bubble.querySelector('.msg-body')?.dataset.regexView === '1';
+  btn.innerHTML = shown ? icon('hiddenEye',14) + '原文' : icon('eye',14) + '美化';
+  btn.title = shown ? '切回模型原文' : '按预设美化正文';
 }
 
-/**
- * 打开会话后**自动**美化所有该美化的消息（用户要的默认行为）。
- *
- * ★ 失败不打扰用户：美化是"锦上添花"，接口挂了不该弹红条 ——
- *   界面保持显示原文即可（这也保证"没有预设 / 没有脚本"的会话**一个字都不变**）。
- */
-async function autoBeautify(root) {
-  const sessionId = state.sessionId;
-  if (!sessionId) return;
-  if (!(state.detail?.regex_view?.display_count > 0)) return;
-  if (typeof document !== 'undefined' && document.hidden) return;
+async function autoBeautify(root, page, before) {
+  const detail = state.detail;
+  if (!detail?.regex_view?.display_count) return;
+  const rows = page || detail.messages.slice(-200);
+  if (!rows.length) return;
+  const signal = pageRequest?.signal;
+  const target = new Map(rows.filter(m => m.role === 'assistant').map(m => [m.id, m.content]));
+  if (!target.size) return;
+  let result;
   try {
-    await loadRegexView(sessionId);
-  } catch {
-    return; // 取不到就当没这回事，保持原文
+    result = await api.get(`/narrative/sessions/${detail.id}/regex-view`,
+      { limit: rows.length, before_id: before }, { signal });
+  } catch (err) {
+    if (!signal?.aborted && state.detail === detail) console.warn('默认美化未完成，可在消息下重试', err.status);
+    return;
   }
-  // 请求期间用户可能已经切走了 —— 别把上一个会话的卡片画到新会话上
-  if (state.sessionId !== sessionId || !regexViewCache.size) return;
-  for (const [mid, item] of regexViewCache) {
-    // ★ 用户明确选过"看原文"的那条不再自动美化（否则每轮刷新都会把选择顶掉）
-    if (regexViewRawChoice.has(mid)) continue;
-    const bubble = root.querySelector(`.msg[data-id="${mid}"]`);
-    if (!bubble) continue;
-    paintRegexView(bubble, item);
+  if (signal?.aborted || state.detail !== detail) return;
+  const matches = new Map(result.items.map(item => [item.message_id, item]));
+  for (const bubble of $$('#messages .msg.assistant[data-id]', root)) {
+    const id = Number(bubble.dataset.id);
+    if (!target.has(id)) continue;
+    const item = matches.get(id);
+    if (item && item.raw !== target.get(id)) continue;
+    if (!item) {
+      unpaintRegexView(bubble);
+      regexViewCache.delete(bubble);
+    } else {
+      if (!regexViewRawChoice.has(id)) paintRegexView(bubble, item);
+      regexViewCache.set(bubble, { html: item.html, raw: item.raw });
+    }
     syncRegexViewButton(bubble);
   }
 }
 
-/** 点按钮：在"美化"与"原文"之间逐条切换（数据不动，纯显示）。 */
 async function showRegexView(root, btn) {
   const bubble = btn.closest('.msg');
   const id = Number(bubble?.dataset.id);
-  const sessionId = state.sessionId;
-  if (!bubble || !id || !sessionId) return;
-
+  const detail = state.detail;
+  if (!id || !detail) return;
   const body = bubble.querySelector('.msg-body');
-  if (!body) return;
-
-  // 已经显示的是美化版 ⇒ 切回原文（纯前端，不发请求）
   if (body.dataset.regexView === '1') {
     unpaintRegexView(bubble);
-    // ★ 记下"用户明确要看原文"：下一轮刷新（silentReload 会重建面板）
-    //   不该把这条又自动美化回去，否则这个开关看起来按不住。
     regexViewRawChoice.add(id);
     syncRegexViewButton(bubble);
     return;
   }
-
-  // 还没有缓存（例如自动美化被跳过 / 这条当时没算出来）⇒ 单独补一次
-  const cached = regexViewCache.get(id);
-  if (cached) {
-    regexViewRawChoice.delete(id); // 用户又要看美化了
-    paintRegexView(bubble, cached);
-    syncRegexViewButton(bubble);
-    return;
-  }
-
-  btn.disabled = true;
-  const originalLabel = btn.textContent;
-  btn.textContent = '渲染中…';
+  const restore = buttonLoading(btn, '渲染中');
   try {
-    // ★ 用 getRaw：`api.get` 只返回 data，而这里还要 envelope.message
-    //   （后端会说明"跑了几条、有没有没执行成功的"），不能丢。
-    const envelope = await api.getRaw(
-      `/narrative/sessions/${sessionId}/messages/${id}/regex-view`,
-    );
-    const data = envelope?.data || {};
-    const html = String(data.html || '');
-    if (!html) {
-      // 后端说"没有可渲染的" ⇒ 不假装成功，把原因说出来
-      toastErr(envelope?.message || '这条消息没有可渲染的美化结果');
-      return;
+    let item = regexViewCache.get(bubble);
+    if (!item) {
+      const { data, message } = await api.getRaw(
+        `/narrative/sessions/${detail.id}/messages/${id}/regex-view`, null, { signal: pageRequest?.signal });
+      if (!bubble.isConnected || detail !== state.detail) return;
+      if (!data?.html || data.html === data.raw) {
+        toastWarn(message || '这条消息没有匹配的美化规则。');
+        return;
+      }
+      item = { html: data.html, raw: data.raw };
+      regexViewCache.set(bubble, item);
+      if (message) toastOk(message);
     }
-    const item = {
-      message_id: id,
-      html,
-      raw: String(data.raw || body.textContent || ''),
-      reasoning_html: data.reasoning_html || '',
-      raw_reasoning: data.raw_reasoning || '',
-      note: envelope?.message || '',
-    };
-    regexViewCache.set(id, item);
+    if (bubble.dataset.showing === 'translation') {
+      const toggle = $('[data-act=toggle-translation]', bubble);
+      if (toggle) toggleTranslation(toggle);
+    }
+    regexViewRawChoice.delete(id);
     paintRegexView(bubble, item);
-    syncRegexViewButton(bubble);
-    if (envelope?.message) toastOk(envelope.message);
   } catch (err) {
-    toastErr(err?.toDisplay ? err.toDisplay() : String(err));
-    btn.textContent = originalLabel;
+    if (bubble.isConnected && err.name !== 'AbortError') toastErr(err.toDisplay?.() || err.message);
   } finally {
-    btn.disabled = false;
+    restore();
+    syncRegexViewButton(bubble);
   }
 }
 
@@ -3213,6 +3153,8 @@ async function translateOneMessage(root, btn) {
     }
     // ★ 与 altTextAttrs 同一判据：卡片与分段消息不覆盖正文，否则 iframe 和分段一起没掉。
     if (body && !needsRichRender(original)) {
+      unpaintRegexView(bubble);
+      syncRegexViewButton(bubble);
       bubble.dataset.altText = original;
       bubble.dataset.showing = 'translation';
       body.textContent = translation.text;
@@ -3896,17 +3838,14 @@ async function silentReload(root) {
    ================================================================== */
 // 新建与设置共用列表。当前角色可能排在第一页以外，不能悄悄选中另一张。
 async function cardChoices(id, signal) {
-  const page = await api.get('/character-cards', { scope: 'all', limit: 100 }, { signal });
-  if (id && !page.items.some(card => card.id === id)) {
-    const card = await api.get(`/character-cards/${id}`, null, { signal });
-    page.items.unshift({ ...card, has_greeting: Boolean(card.greeting) });
-  }
-  return page.items;
+  const list = await api.get('/workspace/options/cards', { selected: id }, { signal });
+  if (id && !list.some(c => c.id === id)) throw new Error('当前角色卡已不可用，请刷新后重试。');
+  return list;
 }
 
 async function presetChoices(signal) {
   try {
-    const result = await api.get('/prompt-presets', null, { signal });
+    const result = await api.get('/workspace/options/presets', null, { signal });
     return Array.isArray(result) ? result : result.items;
   } catch {
     return null;
@@ -3941,7 +3880,7 @@ export async function openCreateDialog(root, signal, { cardId, onCreated } = {})
   try {
     [cards, providers, presets] = await Promise.all([
       cardChoices(cardId, signal),
-      api.get('/providers', null, { signal }),
+      api.get('/workspace/options/providers', null, { signal }),
       presetChoices(signal),
     ]);
   } catch (err) {
@@ -4009,6 +3948,7 @@ export async function openCreateDialog(root, signal, { cardId, onCreated } = {})
       <button class="btn" id="btn-create">创建会话</button>`,
   });
 
+  searchOptions(m, 'cards', cards);
   $('#btn-create', m.root).addEventListener('click', async (e) => {
     const restore = buttonLoading(e.target, '创建中');
     try {
@@ -4040,7 +3980,7 @@ export async function openCreateDialog(root, signal, { cardId, onCreated } = {})
 async function openPureChatDialog(root, signal) {
   let providers;
   try {
-    providers = await api.get('/providers');
+    providers = await api.get('/workspace/options/providers', null, { signal });
   } catch (err) {
     toastErr(err.toDisplay ? err.toDisplay() : String(err));
     return;
@@ -4386,12 +4326,13 @@ async function openMemoryDialog(root, signal) {
   //   · 总结与否**由用户决定**：到点只弹横幅提醒，绝不偷偷花 token（auto 默认关）
   //   · 轮数可调（默认 8）、五种总结提示词、字数上限、可以单独指定总结模型
   //   · 总结内容**可编辑**，并且能「恢复上一次」
-  async function loadSummary() {
+  const summaryUrl = `/narrative/sessions/${detail.id}/memory-summary`;
+  async function loadSummary(data, anchorDraft) {
     const box = $('#mem-summary', m.root);
-    if (!box) return;
-    let data;
+    if (!box || m.signal.aborted) return;
     try {
-      data = await api.get(`/narrative/sessions/${detail.id}/memory-summary`);
+      data ??= await api.get(summaryUrl, null, { signal: m.signal });
+      if (m.signal.aborted) return;
     } catch (err) {
       box.innerHTML = `<div class="alert danger">${esc(err.toDisplay ? err.toDisplay() : String(err))}</div>`;
       return;
@@ -4469,7 +4410,8 @@ async function openMemoryDialog(root, signal) {
             <span class="small muted">
               ${cov ? `覆盖第 ${cov.from_round}~${cov.to_round} 轮` : '还没有总结'}
               ${rem.due ? ` · 已积累 ${rem.pending} 轮待总结` : ''}
-              ${rem.cost_tokens > 0 ? ` · 本次约 ${rem.cost_tokens} token` : ' · 该模式不消耗 token'}
+              <span id="ms-estimate">${s.mode === 'copy' ? ' · 本地整理，不调用模型' :
+                rem.cost_tokens > 0 ? ` · 本次约 ${rem.cost_tokens} token` : ' · 暂无新轮次'}</span>
             </span>
             <span class="spacer"></span>
             <button class="btn sm" id="btn-ms-run">立即总结</button>
@@ -4477,9 +4419,10 @@ async function openMemoryDialog(root, signal) {
             <button class="btn sec sm" id="btn-ms-restore" ${data.history?.length ? '' : 'disabled'}
               title="把总结换回上一个版本">恢复上一次</button>
           </div>
-          <textarea name="ms-content" rows="8" class="mt8"
+          <div class="hint mt8" id="ms-unsaved" role="status" hidden>设置或正文有改动，请先保存再总结。</div>
+          <textarea name="ms-content" rows="8" class="mt8" ${data.content ? '' : 'readonly'}
             style="width:100%;font-family:var(--mono);font-size:12px"
-            placeholder="还没有总结。点「立即总结」生成，或直接在这里手写一份。">${esc(data.content || '')}</textarea>
+            placeholder="还没有总结。首次生成后可直接在这里编辑。">${esc(data.content || '')}</textarea>
           <div class="hint">
             可以直接改上面的内容并点「保存设置」—— 改完会重新盖上覆盖表头；
             历史版本 ${data.history?.length || 0} 份，随时能「恢复上一次」。
@@ -4508,7 +4451,7 @@ async function openMemoryDialog(root, signal) {
 
     // ---------------- 记忆锚点（最多 5 条 / 2000 字）----------------
     const anchorList = $('#ms-anchor-list', m.root);
-    const anchorItems = Array.isArray(data.anchors?.items) ? [...data.anchors.items] : [];
+    const anchorItems = anchorDraft ?? [...(data.anchors?.items || [])];
     const anchorMax = Number(data.anchors?.max_items || 5);
     const anchorMaxChars = Number(data.anchors?.max_chars || 2000);
     const anchorOneMax = Number(data.anchors?.max_one_chars || 500);
@@ -4557,80 +4500,80 @@ async function openMemoryDialog(root, signal) {
       renderAnchors();
     });
     $('#btn-ms-anchor-save', m.root).addEventListener('click', async (e) => {
-      const restore = buttonLoading(e.target, '保存中');
+      const restore = buttonLoading(e.currentTarget, '保存中');
+      box.inert = true;
       try {
         // 空条目由后端清洗（去空白/去重），超限会被拒绝并说明原因
-        const res = await api.put(`/narrative/sessions/${detail.id}/memory-summary/anchors`, {
+        const res = await api.put(summaryUrl + '/anchors', {
           anchors: anchorItems.filter((item) => (item || '').trim()),
         });
-        toastOk(res?.message ? res.message : '锚点已保存');
-        await loadSummary();
-        await openSession(root, detail.id, null);
+        anchorItems.splice(0, anchorItems.length, ...(res.anchors?.items || []));
+        renderAnchors();
+        toastOk('锚点已保存');
       } catch (err) {
         toastErr(err.toDisplay ? err.toDisplay() : String(err));
       } finally {
+        box.inert = false;
         restore();
       }
     });
 
-    const save = async (body, okMsg) => {
-      const res = await api.patch(`/narrative/sessions/${detail.id}/memory-summary`, body);
-      toastOk(res?.message ? res.message : okMsg);
-      await loadSummary();
-      await openSession(root, detail.id, null);
+    // 只提交改动，防止保存偏好时误提交空摘要或为原文生成无意义的历史副本。
+    const fieldKeys = {
+      enabled: 'enabled', auto: 'auto', remind: 'remind', rounds: 'rounds', mode: 'mode',
+      'max-chars': 'max_chars', provider: 'provider_id', 'preset-prompt': 'use_preset_prompt',
+      prompt: 'prompt', content: 'content',
     };
+    const fields = Object.entries(fieldKeys).map(([name, key]) => {
+      const el = $(`[name=ms-${name}]`, box);
+      const read = () => {
+        if (el.type === 'checkbox') return el.checked;
+        if (key === 'provider_id') return el.value ? Number(el.value) : null;
+        if (key === 'rounds' || key === 'max_chars') return Number(el.value);
+        return el.value;
+      };
+      return { key, read, initial: read() };
+    });
+    const changes = () => Object.fromEntries(fields.filter(f => f.initial !== f.read()).map(f => [f.key, f.read()]));
+    const mode = $('[name=ms-mode]', box);
+    const run = $('#btn-ms-run', box);
+    const save = $('#btn-ms-save', box);
+    const revert = $('#btn-ms-restore', box);
+    const syncControls = () => {
+      const dirty = Object.keys(changes()).length > 0;
+      $('#ms-mode-hint', box).textContent = data.modes?.find(item => item.value === mode.value)?.hint || '';
+      $('#ms-unsaved', box).hidden = !dirty;
+      $('#ms-estimate', box).hidden = dirty;
+      $('[name=ms-provider]', box).disabled = mode.value === 'copy';
+      save.disabled = !dirty;
+      run.disabled = dirty || !s.enabled;
+      revert.disabled = dirty || !data.history?.length;
+    };
+    box.oninput = syncControls;
+    syncControls();
 
-    $('#btn-ms-save', m.root).addEventListener('click', async () => {
+    // 直接显示服务端返回的面板。保存设置、总结、恢复均保留尚未保存的锚点。
+    async function apply(btn, label, submit) {
+      if (box.inert || btn.disabled) return;
+      const restore = buttonLoading(btn, label);
+      box.inert = true;
       try {
-        await save(
-          {
-            enabled: $('[name=ms-enabled]', m.root).checked,
-            auto: $('[name=ms-auto]', m.root).checked,
-            remind: $('[name=ms-remind]', m.root).checked,
-            rounds: Number($('[name=ms-rounds]', m.root).value) || 8,
-            mode: $('[name=ms-mode]', m.root).value,
-            max_chars: Number($('[name=ms-max-chars]', m.root).value) || 2000,
-            provider_id: $('[name=ms-provider]', m.root).value || null,
-            use_preset_prompt: $('[name=ms-preset-prompt]', m.root).checked,
-            prompt: $('[name=ms-prompt]', m.root).value,
-            content: $('[name=ms-content]', m.root).value,
-          },
-          '已保存',
-        );
+        const result = await submit();
+        if (!m.signal.aborted) {
+          toastOk(result.message || '已更新');
+          await loadSummary(result.data, anchorItems);
+        }
+        if (!signal?.aborted && state.sessionId === detail.id) void silentReload(root);
       } catch (err) {
-        toastErr(err.toDisplay ? err.toDisplay() : String(err));
-      }
-    });
-    $('[name=ms-mode]', m.root).addEventListener('change', (e) => {
-      const hint = (data.modes || []).find((item) => item.value === e.target.value)?.hint || '';
-      const box2 = $('#ms-mode-hint', m.root);
-      if (box2) box2.textContent = hint;
-    });
-    $('#btn-ms-run', m.root).addEventListener('click', async () => {
-      const btn = $('#btn-ms-run', m.root);
-      // ★ 同样"先给反馈、再 await"：否则用户以为没点上 → 连点 → 重复总结（真实事故）
-      const restore = buttonLoading(btn, '正在总结…');
-      try {
-        const res = await api.post(`/narrative/sessions/${detail.id}/memory-summary/run`, {});
-        toastOk(res?.message ? res.message : '已总结');
-        await loadSummary();
-        await openSession(root, detail.id, null);
-      } catch (err) {
-        toastErr(err.toDisplay ? err.toDisplay() : String(err));
+        if (!m.signal.aborted) toastErr(err.toDisplay?.() || err.message);
       } finally {
+        box.inert = false;
         restore();
       }
-    });
-    $('#btn-ms-restore', m.root).addEventListener('click', async () => {
-      try {
-        const res = await api.post(`/narrative/sessions/${detail.id}/memory-summary/restore`, {});
-        toastOk(res?.message ? res.message : '已恢复');
-        await loadSummary();
-        await openSession(root, detail.id, null);
-      } catch (err) {
-        toastErr(err.toDisplay ? err.toDisplay() : String(err));
-      }
-    });
+    }
+    save.onclick = () => apply(save, '保存中', () => api.patchRaw(summaryUrl, changes()));
+    run.onclick = () => apply(run, '正在总结…', () => api.postRaw(summaryUrl + '/run', {}));
+    revert.onclick = () => apply(revert, '恢复中', () => api.postRaw(summaryUrl + '/restore', {}));
   }
   loadSummary();
 
@@ -4888,9 +4831,11 @@ async function connectModel(root, signal) {
   if (!btn || btn.disabled || !id || !stillHere(id, revision)) return;
   btn.disabled = true;
   try {
-    const providers = await api.get('/providers', null, { signal });
+    const providers = await api.get('/workspace/options/providers', null, { signal });
     if (!stillHere(id, revision)) return;
     if (providers.length) return await openSettingsDialog(root, signal, providers);
+    const { createSessionProvider } = await import('hne/providers');
+    if (!stillHere(id, revision)) return;
     createSessionProvider(async providerId => {
       if (!stillHere(id, revision)) {
         toastOk('配置已创建，可在会话设置里选用。');
@@ -4921,7 +4866,7 @@ async function openSettingsDialog(root, signal, available = null) {
   let providers, cards, presets;
   try {
     [providers, cards, presets] = await Promise.all([
-      available ?? api.get('/providers', null, { signal }),
+      available ?? api.get('/workspace/options/providers', null, { signal }),
       detail.pure_chat ? [] : cardChoices(detail.character_card?.id, signal),
       detail.pure_chat ? [] : presetChoices(signal),
     ]);
@@ -4998,6 +4943,7 @@ async function openSettingsDialog(root, signal, available = null) {
                <button class="btn" id="btn-save-settings">保存</button>`,
   });
 
+  searchOptions(m, 'cards', cards);
   $('#btn-save-settings', m.root).addEventListener('click', async (e) => {
     const restore = buttonLoading(e.target, '保存中');
     try {

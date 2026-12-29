@@ -131,6 +131,7 @@ export function modal({ title, bodyHTML = '', footHTML = '', width = '' } = {}) 
     }
   }
   document.addEventListener('keydown', onKey);
+  window.addEventListener('hne-session-end', close, { signal: lifetime.signal });
 
   mask.addEventListener('click', (e) => {
     if (e.target === mask) close(); // 点遮罩关闭
@@ -179,6 +180,7 @@ export function confirmDialog({
     };
     $('[data-ok]', m.root).addEventListener('click', () => finish(true));
     $('[data-cancel]', m.root).addEventListener('click', () => finish(false));
+    m.signal.addEventListener('abort', () => finish(false), { once: true });
     m.root.querySelector('.x-btn').addEventListener('click', () => finish(false));
   });
 }
@@ -315,10 +317,11 @@ export function freshViewSignal(viewName, routeSignal) {
 
 /** 可能出现在角色卡里的块级标签（用来判断"这段文字是不是一张 HTML 卡片"） */
 const _HTML_HINTS =
-  /<\s*(div|p|br|h[1-6]|ul|ol|li|table|thead|tbody|tr|td|th|section|article|header|footer|blockquote|pre|span|b|strong|i|em|hr|img|style|center|font|details|summary)\b/i;
+  /<\s*(button|div|p|br|h[1-6]|ul|ol|li|table|thead|tbody|tr|td|th|section|article|header|footer|blockquote|pre|span|b|strong|i|em|hr|img|style|center|font|details|summary)\b/i;
 
 /** 允许保留的标签：只留排版类，不留任何能执行/加载外部资源的东西 */
 const _ALLOWED_TAGS = new Set([
+  'button',
   'div', 'span', 'p', 'br', 'hr', 'b', 'strong', 'i', 'em', 'u', 's', 'small',
   'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'ul', 'ol', 'li', 'dl', 'dt', 'dd',
   'table', 'thead', 'tbody', 'tfoot', 'tr', 'td', 'th', 'caption', 'colgroup', 'col',
@@ -401,8 +404,14 @@ export function sanitizeHtml(html, opts = {}) {
       }
 
       const el = document.createElement(tag);
+      if (tag === 'button') el.type = 'button';
       for (const attr of Array.from(child.attributes)) {
         const name = attr.name.toLowerCase();
+        if (((tag === 'button' && name === 'data-game') || (tag === 'span' && name === 'data-game-bind'))
+          && /^[\p{L}\p{N}_.:-]{1,160}$/u.test(attr.value)) {
+          el.setAttribute(name, attr.value);
+          continue;
+        }
         if (name === 'src') {
           // ★ 只有 <img> 且协议安全时才保留 src：
           //   图片是角色卡美化的常用手段（状态栏、头像框），但
@@ -538,7 +547,7 @@ const _BLOCK_TAGS = new Set([
   'div', 'p', 'table', 'thead', 'tbody', 'tfoot', 'tr', 'td', 'th', 'caption',
   'section', 'article', 'header', 'footer', 'blockquote', 'pre', 'ul', 'ol', 'dl',
   'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hr', 'figure', 'figcaption', 'details',
-  'center', 'style', 'img',
+  'center', 'style', 'img', 'button',
 ]);
 
 /** 这些标签出现在**行内**时不算分段边界（正文里夹一个 <b> 不该被切开） */
@@ -867,12 +876,22 @@ export function mountRich(host, html, opts = {}) {
     frame.setAttribute('referrerpolicy', 'no-referrer');
     frame.setAttribute('title', '角色卡 HTML 渲染');
     frame.srcdoc =
-      richDocHead() +
+      richDocHead(opts.gameScene) +
       sanitizeHtml(text, { proseLineBreaks: keepProseLineBreaks }) +
       '</body></html>';
     frame.addEventListener('load', () => {
       // 挂上"图片加载失败"的兜底：外链图床被墙时，用户看到的不该是破图小图标
       patchBrokenImages(frame);
+      // 只允许把操作 ID 交给当前会话预览，卡片不接触 API、凭据或脚本环境。
+      const stage = () => frame.closest('#chat-main')?.querySelector('.game-stage');
+      if (frame.closest('#messages,.gm-html')) {
+        stage()?.dispatchEvent(new CustomEvent('game-bind', { detail: frame }));
+        frame.contentDocument.addEventListener('click', (event) => {
+          const action = event.target.closest('button[data-game]')?.dataset.game;
+          // 游戏模块可能晚于 iframe 就绪。每次从现有会话取舞台，避免保留已卸载的实例。
+          if (action && frame.isConnected) stage()?.dispatchEvent(new CustomEvent('game-preview', { detail: action }));
+        });
+      }
       // 图片是异步加载的，高度会变 —— 分几次量，别只量第一次
       [0, 120, 400, 1000].forEach((delay) => setTimeout(() => fitFrame(frame), delay));
     });
@@ -984,7 +1003,7 @@ export function mountSegmented(host, segments, opts = {}) {
  *   独立文档，父页面的 CSS 变量**不会**自动继承进去，写死就等于把主题锁死在浅色。
  *   现在每次渲染都从父页面把当前主题变量取出来注入，浅色/深色/插件换肤都能跟上。
  */
-function richDocHead() {
+function richDocHead(gameScene = false) {
   const fallback = {
     '--surface-2': '#fafbfc',
     '--surface-3': '#fbfcfd',
@@ -997,6 +1016,7 @@ function richDocHead() {
   const v = (name) => (cs.getPropertyValue(name) || '').trim() || fallback[name];
   return (
     '<!DOCTYPE html><html><head><meta charset="utf-8">' +
+    (gameScene ? '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src data:; style-src \'unsafe-inline\'">' : '') +
     '<style>' +
     'html,body{margin:0;padding:0}' +
     `body{padding:10px 12px;background:${v('--surface-2')};color:${v('--text')};` +

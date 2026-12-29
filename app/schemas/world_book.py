@@ -104,7 +104,45 @@ def normalize_entries(raw: object) -> list[dict]:
     return [normalize_entry(item, index) for index, item in enumerate(raw)]
 
 
-class WorldBookCreate(BaseModel):
+class _WorldBookInput(BaseModel):
+    """创建与部分更新共享清洗规则，是否允许空值由各自的字段声明决定。"""
+
+    @field_validator("name", check_fields=False)
+    @classmethod
+    def _strip_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = value.strip()
+        if not value:
+            raise ValueError("世界书名称不能为空")
+        return value
+
+    @field_validator("description", check_fields=False)
+    @classmethod
+    def _clean_description(cls, value: str | None) -> str | None:
+        return clean_text(value)
+
+    @field_validator("entries", check_fields=False)
+    @classmethod
+    def _validate_entries(
+        cls, value: list[dict[str, Any]] | None
+    ) -> list[dict[str, Any]] | None:
+        if value is None:
+            return None
+        return normalize_entries(value)
+
+    @model_validator(mode="after")
+    def _collect_scan_settings(self) -> "_WorldBookInput":
+        """只收集明确提交的扫描参数，避免 PATCH 时用默认值覆盖存量。"""
+        settings: dict[str, int] = {}
+        for field in ("scan_depth", "token_budget"):
+            if field in self.model_fields_set and getattr(self, field) is not None:
+                settings[field] = int(getattr(self, field))
+        self.book_settings = settings
+        return self
+
+
+class WorldBookCreate(_WorldBookInput):
     """新建世界书。"""
 
     name: str = Field(..., min_length=1, max_length=200, description="世界书名称")
@@ -131,54 +169,14 @@ class WorldBookCreate(BaseModel):
         description="最多允许注入多少 token 的设定正文（对应规范的 token_budget，默认 1024）",
     )
 
-    @field_validator("name")
-    @classmethod
-    def _strip_name(cls, value: str) -> str:
-        value = value.strip()
-        if not value:
-            raise ValueError("世界书名称不能为空")
-        return value
-
-    @field_validator("description")
-    @classmethod
-    def _clean_description(cls, value: str | None) -> str | None:
-        return clean_text(value)
-
-    @field_validator("entries")
-    @classmethod
-    def _validate_entries(cls, value: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        return normalize_entries(value)
-
     book_settings: dict[str, int] = Field(
         default_factory=dict,
         exclude=True,
         description="本次显式提交的扫描参数（服务层写进 extra_data 用；不出现在请求/响应里）",
     )
 
-    @model_validator(mode="after")
-    def _collect_scan_settings(self) -> "WorldBookCreate":
-        """只收集**显式提交**的扫描参数，整理成 book_settings。
 
-        ★ 为什么要单独收集，而不是让服务层去读 self.scan_depth？
-          因为 PATCH 语义需要区分「没提交」与「提交了」。
-          服务层拿到 book_settings 这个干净字典后，
-          "更新 extra_data" 就是一次 dict.update，不必再判断哪些字段出现过。
-
-        ★ 为什么要声明成 Field 而不是直接 self.book_settings = {...}？
-          pydantic v2 禁止给未声明的字段赋值（会抛 "object has no field"）。
-          声明 + exclude=True 既满足校验，又不会污染请求/响应结构。
-        """
-        settings: dict[str, int] = {}
-        for field in ("scan_depth", "token_budget"):
-            if field in self.model_fields_set:
-                value = getattr(self, field)
-                if value is not None:
-                    settings[field] = int(value)
-        self.book_settings = settings
-        return self
-
-
-class WorldBookUpdate(BaseModel):
+class WorldBookUpdate(_WorldBookInput):
     """更新世界书（PATCH 语义）。
 
     规则与角色卡一致：字段**不出现**在请求里 = 保持原值；
@@ -195,41 +193,7 @@ class WorldBookUpdate(BaseModel):
     scan_depth: int | None = Field(default=None, ge=1, le=200)
     token_budget: int | None = Field(default=None, ge=0, le=100_000)
 
-    @field_validator("name")
-    @classmethod
-    def _strip_name(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        value = value.strip()
-        if not value:
-            raise ValueError("世界书名称不能为空")
-        return value
-
-    @field_validator("description")
-    @classmethod
-    def _clean_description(cls, value: str | None) -> str | None:
-        return clean_text(value)
-
-    @field_validator("entries")
-    @classmethod
-    def _validate_entries(
-        cls, value: list[dict[str, Any]] | None
-    ) -> list[dict[str, Any]] | None:
-        if value is None:
-            return None
-        return normalize_entries(value)
-
     book_settings: dict[str, int] = Field(default_factory=dict, exclude=True)
-
-    @model_validator(mode="after")
-    def _collect_scan_settings(self) -> "WorldBookUpdate":
-        """与 WorldBookCreate 同样的处理：只收集显式提交的扫描参数。"""
-        settings: dict[str, int] = {}
-        for field in ("scan_depth", "token_budget"):
-            if field in self.model_fields_set and getattr(self, field) is not None:
-                settings[field] = int(getattr(self, field))
-        self.book_settings = settings
-        return self
 
 
 class WorldBookBrief(BaseModel):

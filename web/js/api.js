@@ -236,8 +236,8 @@ export const api = {
     }
     return response.text();
   },
-  async post(path, body, query) {
-    return (await request('POST', path, { body, query })).data;
+  async post(path, body, query, opts) {
+    return (await request('POST', path, { ...opts, body, query })).data;
   },
   async postRaw(path, body, query) {
     return request('POST', path, { body, query });

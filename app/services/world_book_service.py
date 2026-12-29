@@ -43,31 +43,9 @@ def _entry_stats(entries: list | None) -> tuple[int, int]:
     return total, enabled
 
 
-def _display_name(row: WorldBook, total: int) -> str:
-    """界面显示用的名字。
-
-    ★ 为什么要有这个字段？
-      规范里世界书的名字是可选的，很多卡不写。数据库忠实存 NULL，
-      但界面上总不能显示一片空白，所以给一个兜底文案。
-      把「存储值」和「显示值」分开之后：
-        · 数据保持忠实（导出时能原样还原成「没有名字」）
-        · 界面依然友好
-      如果直接把兜底文案写进数据库，导出结果就会和原始数据不一致了。
-    """
-    if row.name:
-        return row.name
-    return f"未命名世界书（{total} 条）"
-
-
 def display_name_for(name: str | None, entry_count: int) -> str:
-    """`_display_name` 的纯参数版本。
-
-    列表查询为了不读 entries 大列，只拿到标量字段、没有 ORM 行对象，
-    所以这里再提供一个"传字符串"的版本，保证两处兜底文案完全一致。
-    """
-    if name:
-        return name
-    return f"未命名世界书（{entry_count} 条）"
+    """未命名的世界书只在展示时使用兜底文案，导出时保留原值。"""
+    return name or f"未命名世界书（{entry_count} 条）"
 
 
 # ==================================================================
@@ -318,22 +296,6 @@ def delete_book(
 # ==================================================================
 #  ORM 行 -> 对外结构
 # ==================================================================
-def serialize_brief(row: WorldBook, *, card_count: int = 0) -> dict:
-    total, enabled = _entry_stats(row.entries)
-    return {
-        "id": row.id,
-        "user_id": row.user_id,
-        "name": row.name,
-        "display_name": _display_name(row, total),
-        "description": row.description,
-        "entry_count": total,
-        "enabled_entry_count": enabled,
-        "card_count": card_count,
-        "created_at": row.created_at,
-        "updated_at": row.updated_at,
-    }
-
-
 def serialize_detail(row: WorldBook, *, used_by_cards: list[dict] | None = None) -> dict:
     total, enabled = _entry_stats(row.entries)
     # 3.9：把「关键词触发检索」的生效参数一并返回，界面要能看懂"为什么这次没注入"
@@ -344,7 +306,7 @@ def serialize_detail(row: WorldBook, *, used_by_cards: list[dict] | None = None)
         "id": row.id,
         "user_id": row.user_id,
         "name": row.name,
-        "display_name": _display_name(row, total),
+        "display_name": display_name_for(row.name, total),
         "description": row.description,
         "entries": list(row.entries or []),
         "entry_count": total,
@@ -363,15 +325,10 @@ def serialize_ref(row: WorldBook) -> dict:
     return {
         "id": row.id,
         "name": row.name,
-        "display_name": _display_name(row, total),
+        "display_name": display_name_for(row.name, total),
         "entry_count": total,
         "enabled_entry_count": enabled,
     }
-
-
-def serialize_name_map(rows: list[WorldBook]) -> dict[int, str]:
-    """id -> 显示名字的映射，供角色卡列表显示「已关联哪本书」。"""
-    return {row.id: _display_name(row, _entry_stats(row.entries)[0]) for row in rows}
 
 
 # ==================================================================
@@ -382,7 +339,7 @@ def book_from_v2(raw: dict) -> dict:
 
     ★ 刻意**不给没名字的世界书补名字**（哪怕界面显示起来会好看些）：
       一旦补了，导出结果就和原始数据不一致，
-      会破坏「导入导出往返完全一致」这个性质。界面上的兜底见 _display_name。
+      会破坏「导入导出往返完全一致」这个性质。界面上的兜底见 display_name_for。
 
     ★ extra_data 收下除 name/description/entries 之外的一切，
       包括 scan_depth（扫描深度）、token_budget（token 预算）、
