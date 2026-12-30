@@ -73,6 +73,22 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$trial\云梦枢 Web $v
 
 按[试玩流程](../docs/交接指南.md#不用真实凭据验证一局)核对游戏和存档，退出后检查 `profile\data\app.sqlite3`。确认两版使用同一套前端与后端，未夹带开发配置、日志、用户数据或私钥。构建脚本不签名、不自动发布。
 
+## 打包示例与校验
+
+示例包从本次构建的同一份源码取 `examples/` 下 5 份 JSON。文件放在 ZIP 根目录。附一份简短说明，指明人物设定单独导入，并链接到本版本的[风邮志指南](../examples/风邮志.md)。解压后比对原始字节，在成品中实际导入。只归档公开示例，不能直接压缩本地 `release/` 或整份源码目录。
+
+确认两个程序和示例都已生成，再从仓库根目录计算 SHA256。下面命令会在发布目录生成一份清单。
+
+```powershell
+$version = (Get-Content desktop/package.json -Raw -Encoding UTF8 | ConvertFrom-Json).version
+$files = @("YunMengHub-Setup-$version.exe", "YunMengHub-Web-$version.zip", "YunMengHub-Examples-$version.zip")
+$checks = foreach ($file in $files) {
+    $hash = Get-FileHash -LiteralPath (Join-Path release $file) -Algorithm SHA256 -ErrorAction Stop
+    "$($hash.Hash.ToLowerInvariant())  $file"
+}
+$checks | Set-Content -LiteralPath "release/YunMengHub-$version-SHA256.txt" -Encoding ASCII
+```
+
 ## 更新发布文档
 
 发布新版本时先对照标签、源码版本和发行附件的文件名。确认两版 SHA256 后再更新 [README](../README.md) 和 [安装指南](../docs/桌面版安装.md) 的直链、版本与大小。下载按钮在 [docs/images](../docs/images) 中，按钮文字和替代文本也要同步。

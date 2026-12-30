@@ -15,10 +15,15 @@ from app.db.models.character_card import CharacterCard
 from app.db.models.llm_provider import LLMProvider
 from app.db.models.message import Message
 from app.db.models.narrative import NarrativeSession
+from app.db.models.npc_experience import NpcExperience
+from app.db.models.npc_turn import NpcTurn
 from app.db.models.plugin import Plugin
 from app.db.models.prompt_preset import PromptPreset
+from app.db.models.story_fact import StoryFact
 from app.db.models.user import User
 from app.db.models.world_book import WorldBook
+from app.db.models.world_change import WorldChange
+from app.db.models.world_entry import WorldEntry
 
 __all__ = [
     "User",
@@ -26,8 +31,13 @@ __all__ = [
     "CharacterCard",
     "WorldBook",
     "NarrativeSession",
+    "NpcTurn",
+    "NpcExperience",
     "Message",
     "PromptPreset",
     "Plugin",
     "CardState",
+    "WorldEntry",
+    "WorldChange",
+    "StoryFact",
 ]

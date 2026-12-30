@@ -697,6 +697,30 @@ class TestBuiltinGuard:
     所以这里断言的是四件事：默认就有、追加在最后、删掉真的没了、能还原。
     """
 
+    @pytest.mark.parametrize("scope", ["global", "session"])
+    def test_selecting_builtin_guard_keeps_card_in_request(
+        self, client: TestClient, user: dict, scope: str
+    ) -> None:
+        card = make_card(client, user, scenario="风邮局的末班船刚刚靠岸。")
+        provider = make_provider(client, user)
+        session = make_session(client, user, card["id"], provider["id"])
+        headers = user["headers"]
+        presets = client.get(PRESETS, headers=headers).json()["data"]
+        guard = next(p["id"] for p in presets if p["is_builtin"])
+        url = f"{BASE}/{session['id']}"
+        if scope == "global":
+            response = client.patch(f"{PRESETS}/{guard}", json={"is_active": True}, headers=headers)
+        else:
+            response = client.patch(url, json={"prompt_preset_id": guard}, headers=headers)
+        assert response.is_success
+        sent = client.post(f"{url}/messages", json={"content": "我想上船。"}, headers=headers)
+        assert sent.is_success
+        request = last_request()
+        assert card["scenario"] in request.system_prompt
+        assert card["personality"] in request.system_prompt
+        assert request.system_prompt.count("身份认知") == 1
+        assert any(card["post_history_instructions"] in msg.content for msg in request.messages)
+
     def test_guard_is_appended_after_user_preset(
         self, client: TestClient, user: dict
     ) -> None:

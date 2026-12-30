@@ -18,6 +18,8 @@
 |---|---|---|
 | 网页导航、阅读、样式 | `web/index.html`、`web/js/app.js`、`web/js/folio.js`、`web/css/edition.css` | `tests/test_console.py`、`tests/test_chat_browser.py` |
 | 游戏规则、存档与交互 | `app/narrative/game/`、`web/js/game.js`、`web/examples/game-travel.json` | `tests/test_game.py`、`tests/test_chat_browser.py` |
+| 游戏内对话与开放世界 | `app/narrative/game/turn.py`、`open_world.py`、`archive.py`、`web/js/game-story.js` | `tests/test_game_dialogue.py`、`tests/test_open_world.py`、`tests/test_windpost.py` |
+| 人物、视角和地点沿革 | `app/narrative/npc_presence.py`、`npc_shared.py`、`world_history.py`、`story_memory.py` | `tests/test_npc_presence.py`、`tests/test_npc_shared.py`、`tests/test_world_history.py`、`tests/test_story_memory.py` |
 | 全局查找与固定 | `app/api/v1/workspace.py`、`web/js/workspace.js` | `tests/test_workspace.py`、`tests/test_chat_browser.py` |
 | 专属主题、CSS 插件 | `web/js/views/plugins.js`、`app/services/plugin_service.py`、`app/api/v1/plugins.py` | `tests/test_plugins.py` 和浏览器测试 |
 | 会话、流式、分支 | `app/api/v1/narrative.py`、`app/narrative/engine.py`、`app/narrative/timeline.py`、`web/js/views/chat.js` | `tests/test_narrative.py`、`tests/test_branch.py`、`tests/test_story_integrity.py`、桌面测试 |

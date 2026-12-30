@@ -97,6 +97,10 @@ def objectives(r, s, k, values):
                 rows.append(
                     {**data, "text": "抵达" + r.places[need].name, "destination": need}
                 )
+        elif subject == "talked" and ref in r.people:
+            rows.append({**data, "text": "交谈 · " + r.people[ref].name})
+        elif subject == "vars" and ref.startswith("won_") and ref[4:] in r.enemies:
+            rows.append({**data, "text": "击败 " + r.enemies[ref[4:]].name})
         elif subject in ("items", "stats", "bonds"):
             source = {"items": r.items, "stats": r.stats, "bonds": r.people}[subject]
             if ref not in source:

@@ -48,6 +48,26 @@ def send(client, user, url, v, op="act", **payload):
     return response.json()["data"]
 
 
+def test_story_game_separates_confirmed_rules_from_free_dialogue(client, user):
+    _, url, start_view = start(client, user, {**LIGHT, "dialogue_entry": "回到灯塔"})
+    headers = user["headers"]
+    assert start_view["story"]["entry"] == "回到灯塔"
+
+    def detail():
+        return client.get(url[:-5], headers=headers).json()["data"]
+
+    initial = detail()
+    assert initial["game_revision"] == start_view["rev"]
+    assert "只叙述已结算" not in initial["prompt"]["system_prompt"]
+    assert "灯亮了" not in initial["prompt"]["system_prompt"]
+    lit = send(client, user, url, start_view, action="light")
+    current = detail()
+    assert current["game_revision"] == lit["rev"] != start_view["rev"]
+    assert "灯亮了" in current["prompt"]["system_prompt"]
+    assert "只叙述已结算" not in current["prompt"]["system_prompt"]
+    assert current["message_count"] == initial["message_count"]
+
+
 def test_game_progress(client, user, other_user):
     card, url, first = start(client, user)
     assert client.get(url, headers=other_user["headers"]).status_code == 404

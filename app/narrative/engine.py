@@ -58,13 +58,14 @@ from app.narrative import card_state as card_state_mod
 from app.narrative import dice as dice_mod
 from app.narrative import imagegen as imagegen_rules
 from app.narrative import memory as memory_mod
+from app.narrative import story_memory, npc, npc_life
 from app.narrative import plugin_runtime
 from app.narrative import presets
 from app.narrative import retrieval as retrieval_mod
 from app.narrative import state as state_mod
 from app.narrative import summary as summary_mod
 from app.narrative import tavern_regex
-from app.narrative.game import core as game_core
+from app.narrative.game import core as game_core, turn as game_turn
 from app.narrative import translate as translate_mod
 from app.narrative import world_book_scanner
 from app.narrative.prompt_builder import PromptPlan, build_prompt
@@ -181,6 +182,9 @@ class PreparedTurn:
     context: ContextPlan
     adapter: BaseLLMProvider
     provider_row: LLMProvider
+    game: game_turn.Turn | None = None
+    story: story_memory.Recall | None = None
+    pov: npc.Perspective | None = None
     card: CharacterCard | None = None
     book: WorldBook | None = None
     summary_updated: bool = False
@@ -228,6 +232,7 @@ def build_session_prompt(
     plugins: list[Any] | None = None,
     pure_chat: bool = False,
     visible_ids: set[int] | None = None,
+    isolated: bool = False,
 ) -> SessionPrompt:
     """把「世界书关键词触发 + 长期记忆召回 + 提示词拼装」串成一步。
 
@@ -288,6 +293,7 @@ def build_session_prompt(
     #   「查看提示词」预览走的也是这一条路，所以预览与真实请求一致。
     result = retrieval_mod.retrieve(
         book=book,
+        semantic_provider=(lambda: ([], [])) if isolated else None,
         history=history,
         query=query,
         visible_ids=visible_ids,
@@ -412,10 +418,51 @@ def prepare_turn(
 
 
 def _assemble_turn(
-    db: Session, session: NarrativeSession, history: list[Message], staging: bool,
-    provider_row: LLMProvider, adapter: Any,
+    db: Session,
+    session: NarrativeSession,
+    history: list[Message],
+    staging: bool,
+    provider_row: LLMProvider,
+    adapter: Any,
 ) -> PreparedTurn:
-    card, book = load_card_and_book(db, session)
+    config = npc.settings(session)
+    action = (
+        game_turn.prepare(
+            session,
+            history[-1],
+            adapter,
+            () if config.isolate else history[:-1],
+            db=db,
+            private=config.isolate and npc.is_private(history[-1].content),
+            clock=config.clock,
+        )
+        if history and history[-1].role == "user"
+        else None
+    )
+    scene = action.scene if action else session
+    card, book = load_card_and_book(db, scene)
+    pov = npc.prepare(db, session, scene, card, history, config)
+    isolated = bool(pov and pov.isolate)
+    if pov:
+        if history:
+            npc_life.advance(pov, action, history[-1], adapter, db=db, room=session)
+        history = pov.history
+    shared_note = pov.shared_note if pov else ""
+    story = story_memory.recall(
+        db,
+        session,
+        history,
+        scene=scene,
+        card=card,
+        budget=max(
+            80,
+            min(550, max(150, adapter.budget.input_budget // 20))
+            - estimate_tokens(shared_note),
+        ),
+        pov=pov,
+    )
+    if shared_note:
+        story.prompt += "\n" + shared_note + "\n"
 
     # ---------------- 记忆总结：由**会话设置**决定做不做（用户要求"不强制"）----------------
     # ★ 规则（见 app/narrative/summary.py 与「记忆管理面板」）：
@@ -427,7 +474,7 @@ def _assemble_turn(
     visible_ids = {m.id for m in history}
     summary_outcome = None
     summary_state: dict[str, Any] = {}
-    if not sessions.is_pure_chat(session):
+    if not isolated and not sessions.is_pure_chat(session):
         summary_settings = summary_mod.load_settings(session)
         if summary_settings.get("enabled") and summary_settings.get("auto"):
             with summary_adapter(db, session, summary_settings, provider_row, borrowed=adapter) as model:
@@ -455,7 +502,14 @@ def _assemble_turn(
         history = summary_mod.filter_uncovered(session, history)
 
     preset_row, preset_config = resolve_preset(db, session)
+    # 长历史中将检索到的少量事实放在本次发言之前，减少小模型遗漏。仅注入一次。
+    recent_story = bool(
+        story.prompt
+        and (len(history) > 20 or isolated)
+        and getattr(adapter, "supports_mid_conversation_system", True)
+    )
     built = build_session_prompt(
+        isolated=isolated,
         visible_ids=visible_ids,
         user_id=session.user_id,
         session_id=session.id,
@@ -469,7 +523,13 @@ def _assemble_turn(
         #   纯聊天没有状态协议；卡没定义状态栏（空 schema）时 render_for_prompt
         #   返回空串，prompt_builder 也就不会追加输出契约 —— 不硬塞一套它没用过的字段。
         state_block=(
-            "" if sessions.is_pure_chat(session) else state_mod.render_for_prompt(session)
+            ""
+            if sessions.is_pure_chat(session)
+            else (
+                pov.projected_state(scene)
+                if isolated
+                else state_mod.render_for_prompt(scene)
+            )
         ),
         # ★ schema 也要一起传：输出契约（追加在提示词最末）里的字段清单必须与
         #   "当前状态"那一节的字段一致，否则同一份提示词里前后自相矛盾。
@@ -477,25 +537,44 @@ def _assemble_turn(
         # ★ 记忆锚点：用户手写的硬设定，固定注入（排在 世界设定 → 锚点 → 回忆 之间）。
         #   纯聊天不注入（它刻意是一条干净通道）。
         anchors_block=(
-            "" if sessions.is_pure_chat(session) else anchors_mod.render_block(session) + game_core.context(session)
+            ""
+            if sessions.is_pure_chat(session)
+            else ("" if isolated else anchors_mod.render_block(session))
+            + (pov.prompt() if pov else "")
+            + ("" if recent_story else story.prompt)
+            + game_core.context(scene)
+            + (action.prompt() if action else "")
         ),
         # ★ 翻译中间件（prompt 模式）的"输出语言"要求：纯聊天也要（它就是给通用助手的）
         translate_hint=translate_mod.prompt_hint(translate_mod.load_settings(session)),
         # ★ 插件也要在这里带上：不带的话「查看提示词」看不到正则/注入的效果，
         #   而实际请求里却有 —— 又是一次"预览与实际不一致"。
-        plugins=plugin_service.load_enabled(db, session.user_id, kinds=plugin_service.PROMPT_KINDS),
+        plugins=plugin_service.load_enabled(
+            db, session.user_id, kinds=plugin_service.PROMPT_KINDS
+        ),
         # ★ 纯聊天走通用助手装配（判据来自 kind 列，见 sessions.is_pure_chat）
         pure_chat=sessions.is_pure_chat(session),
     )
     prompt = built.prompt
+    reserve = estimate_tokens(built.memory_block) if built.memory_block else 0
+    if recent_story:
+        from app.llm.schema import ChatMessage
+        from .context_manager import estimate_message_tokens
+
+        note = ChatMessage.system(story.prompt)
+        tail = bool(
+            prompt.messages and prompt.messages[-1].content.startswith("[系统指令")
+        )
+        prompt.depth_messages.append((2 if tail else 1, note))
+        reserve += estimate_message_tokens(note)
 
     context = prepare_context(
         prompt.messages,
         budget=adapter.budget,
-        summary=session.rolling_summary,
+        summary=None if isolated else session.rolling_summary,
         # ★ 给召回内容预留位置：不预留的话，回忆会把最近的对话挤出预算，
         #   出现"模型记得很久以前的事，却不记得刚刚说了什么"的荒谬结果
-        reserve_tokens=estimate_tokens(built.memory_block) if built.memory_block else 0,
+        reserve_tokens=reserve,
         # ★ 深度注入的块在这里插回（在裁剪**之后**，见 context_manager 的说明）
         depth_messages=prompt.depth_messages,
         # Anthropic 不接受对话中间的 system 消息 → 让裁剪层做降级并回报
@@ -508,7 +587,7 @@ def _assemble_turn(
         },
     )
 
-    if context.dropped_messages:
+    if context.dropped_messages and not isolated:
         if staging:
             summary_mod.append_dropped(session, context.dropped_messages, original_history)
         else:
@@ -528,6 +607,9 @@ def _assemble_turn(
         context=context,
         adapter=adapter,
         provider_row=provider_row,
+        game=action,
+        story=story,
+        pov=pov,
         card=card,
         book=book,
         # 两条"摘要被动过"的路径：① 分层合并（攒够一块就重写一份）
@@ -1016,6 +1098,10 @@ def save_assistant_reply(
     estimated_input_tokens: int | None = None,
     notes: list[str] | None = None,
     reasoning: str | None = None,
+    action: game_turn.Turn | None = None,
+    player: Message | None = None,
+    memories: story_memory.Extraction | None = None,
+    pov: npc.Perspective | None = None,
 ) -> Message:
     """助手回复落库，并更新会话统计。
 
@@ -1038,12 +1124,29 @@ def save_assistant_reply(
       所以这里并不需要额外的分支 —— 那正是"只在唯一落库点做"的好处。
     """
     card_hit: dict[str, Any] | None = None
+    if action is not None:
+        if not state_mod.extract_state_block(content)[0].strip():
+            raise BadRequestError("模型没有返回剧情正文，本次行动未结算。请重试。")
     if sessions.is_pure_chat(session):
         content, _ = state_mod.extract_state_block(content)
         state_meta = {"required": False}
         raw_state = None
     else:
-        content, state_notes, state_meta = state_mod.apply_reply_with_meta(session, content)
+        discoveries = [] if action and action.dynamic else None
+        content, state_notes, state_meta = state_mod.apply_reply_with_meta(
+            session, content, expire_suggestions=True, world_sink=discoveries
+        )
+        if action is not None:
+            if not content.strip():
+                raise BadRequestError("模型缺少剧情正文，本次行动未执行。")
+            allow_discoveries = not action.quiet_wait and not (
+                pov and pov.isolate and (pov.private or pov.sealed_context)
+            )
+            action.apply(
+                session,
+                player,
+                discoveries[0] if discoveries and allow_discoveries else None,
+            )
         # ★ 原始 <state> 块单独落一列（界面「看作者原格式」用）：卡作者写的复杂排版
         #   被解析成结构化字段后就没了，留一份原文；遥测里不带它（漂移统计只认 counts）。
         raw_state = state_meta.pop("raw", None)
@@ -1052,11 +1155,19 @@ def save_assistant_reply(
         #   ① SQLite 上两把写锁互等（database is locked）；
         #   ② 卡状态可能先于回复可见，指向一条还不存在的消息。
         card_hit = state_meta.pop("card_state", None)
+        if action is not None and action.report:
+            state_meta["game"] = action.report
+        if getattr(session, "game_rev", None):
+            rules,settled = game_core.gameplay(session)
+            if rules.dialogue_entry:
+                game_turn.sync(session, rules, settled)
         if notes is not None:
             notes.extend(state_notes)
 
     dice_spec = plugin_runtime.dice_spec(plugin_service.load_enabled(db, session.user_id, kinds=("dice",)))
-    content, dice_rolls = dice_mod.resolve_model_rolls(content, dice_spec)
+    # 游戏检定已经完成，模型重复写出的掷骰标记不应再产生一颗骰子。
+    checked = action and action.report and action.report.get("roll")
+    content, dice_rolls = dice_mod.resolve_model_rolls(content, None if checked else dice_spec)
     # ★ 生图标签无论插件是否启用都要剥掉（与 <roll> 同一条纪律）：
     #   绝不能让用户看到 <hne-image>…</hne-image> 这种原始协议文本。
     #   真正生成图片在回复落库之后（见 reply / stream_reply），
@@ -1082,7 +1193,9 @@ def save_assistant_reply(
         #   必须在这里写（落库的唯一入口），事后无法从正文反推 —— `<state>` 已被剥掉。
         #   `required=False` 表示这一轮压根没要求输出状态块（纯聊天 / 卡没声明状态栏），
         #   统计漂移时**不该**把它算成"漏输出"。
-        state_meta_json=json.dumps(state_meta, ensure_ascii=False) if state_meta else None,
+        state_meta_json=json.dumps(state_meta, ensure_ascii=False)
+        if state_meta
+        else None,
         # ★ 原始 <state> 文本：留给界面「看作者原格式」（解析成字段后原排版就没了）
         state_raw_json=raw_state,
         # ★ 骰点：模型请求的点数（或"它写了个坏表达式"这件事）也在这里落库
@@ -1098,6 +1211,38 @@ def save_assistant_reply(
     )
     db.add(message)
     session.message_count = (session.message_count or 0) + 1
+    if pov and pov.shared_frames:
+        from . import npc_shared
+
+        npc_shared.remember_reply(db, session, pov, content)
+    if pov and pov.world_history:
+        if not pov.private and not pov.sealed_context and not (action and action.quiet_wait):
+            pov.world_history.observe(content)
+        if notes is not None:
+            notes.extend(dict.fromkeys(pov.world_history.warnings[:2]))
+    if (
+        pov
+        and player
+        and player.checkpoint_json
+        and (action is None or pov.decision or pov.reviews or pov.shared)
+    ):
+        checkpoint = json.loads(player.checkpoint_json)
+        if action is None:
+            checkpoint["action"] = {
+                "activity": {"batch": pov.batch}
+                if pov.batch is not None
+                else next((e for e in pov.events if e["kind"] != "传话"), None)
+            }
+        if pov.shared:
+            checkpoint["action"]["shared"] = pov.shared
+        if pov.reviews:
+            checkpoint["action"]["reviews"] = pov.reviews
+        if pov.decision:
+            checkpoint["action"]["social"] = pov.decision
+        player.checkpoint_json = game_core.dump(checkpoint)
+    if pov and pov.blocked and notes is not None:
+        notes.append(pov.blocked)
+    story_memory.persist(db, session, player, message, memories, notes, pov=pov)
     if card_hit is not None:
         # ★ 先把消息 flush 出去拿到 id（卡状态要记"来自哪条消息"），
         #   再写卡状态 —— 两步都在下面同一次 commit 里。
@@ -1143,6 +1288,9 @@ def reply(db: Session, session: NarrativeSession, user_message: Message) -> tupl
     started = time.perf_counter()
     try:
         result = turn.adapter.chat(build_request(adapter=turn.adapter, plan=turn.context))
+        memories = None
+        if story_memory.needed(turn.story, result.content, result.finish_reason):
+            memories = story_memory.extract(turn.adapter, turn.story, result.content)
     except BaseException:
         # 调用失败也要更新活跃时间：用户确实说过话，列表排序应当把它顶上来
         touch_session(db, session)
@@ -1154,11 +1302,21 @@ def reply(db: Session, session: NarrativeSession, user_message: Message) -> tupl
     # ★ 先取出模型请求的配图描述，再把标签从正文里剥掉；
     #   图片在回复落库之后才生成（失败也不能影响这条回复）。
     content, image_requests = imagegen_rules.split_requests(result.content)
+    if (
+        turn.pov or (turn.game and (turn.game.changes_game or turn.game.dynamic))
+    ) and result.finish_reason in ("length", "content_filter"):
+        raise BadRequestError("模型回复不完整，行动未执行，请重试")
     message = save_assistant_reply(
         db,
         session,
         content=content,
         model_name=result.model or turn.provider_row.model_name,
+        action=turn.game,
+        player=user_message,
+        memories=memories,
+        pov=turn.pov
+        if result.finish_reason not in ("length", "content_filter")
+        else None,
         token_count=result.usage.completion_tokens or estimate_tokens(result.content),
         latency_ms=latency_ms,
         usage=result.usage,
@@ -1174,13 +1332,14 @@ def reply(db: Session, session: NarrativeSession, user_message: Message) -> tupl
     #   ★ 翻译中间件：先把回复译好（如果开了），再写记忆 ——
     #     写进记忆的是**给人看的那一份**（见 _display_message）。
     translate_reply(db, session, message, result.notes)
-    remember_turn(
-        user_id=session.user_id,
-        session_id=session.id,
-        user_message=_display_message(user_message),
-        assistant_message=_display_message(message),
-        char_name=getattr(turn.card, "name", None),
-    )
+    if not (turn.pov and turn.pov.isolate):
+        remember_turn(
+            user_id=session.user_id,
+            session_id=session.id,
+            user_message=_display_message(user_message),
+            assistant_message=_display_message(message),
+            char_name=getattr(turn.card, "name", None),
+        )
     # ★ 生图放在"落库 + 翻译 + 记忆"之后：
     #   前面三步任何一步失败都不该让用户连配图都看不到；反过来，配图失败也不该
     #   影响已经保存/已经译好的正文。
@@ -1270,6 +1429,12 @@ def stream_reply(
                 usage = chunk.usage
             if chunk.finish_reason:
                 finish_reason = chunk.finish_reason
+        memories = None
+        if turn.story and turn.story.mode != "off":
+            rendered = "".join(buffer)
+            if story_memory.needed(turn.story, rendered, finish_reason):
+                yield "notes", {"notes": ["正在整理本轮剧情记忆…"]}
+                memories=story_memory.extract(adapter,turn.story,rendered)
     except BaseException:
         # 调用中途失败：把已经生成的部分**保留下来**（用户至少看到了那些字），
         # 然后让异常继续往上抛，由接口层发 error 事件
@@ -1326,7 +1491,11 @@ def stream_reply(
         return
 
     # 重写会移除后续剧情。只收到片段、缺失结束信号时，不能当作完整的替代稿。
-    if draft is not None and finish_reason in (None, "length", "content_filter"):
+    if (
+        draft is not None
+        or turn.pov
+        or (turn.game and (turn.game.changes_game or turn.game.dynamic))
+    ) and finish_reason in (None, "length", "content_filter"):
         reason = {
             None: "服务商没有返回生成完成标记",
             "length": "新回复超过输出上限，可调大最大输出 Token 后重试",
@@ -1334,7 +1503,7 @@ def stream_reply(
         }[finish_reason]
         yield "error", {
             "code": "LLM_INCOMPLETE_REPLY",
-            "message": f"{reason}。已保留原剧情。",
+            "message": f"{reason}。已保留原剧情。" if draft is not None else f"{reason}。本次行动未执行，可重试。",
             "status": 502,
             "detail": {"finish_reason": finish_reason},
         }
@@ -1352,7 +1521,12 @@ def stream_reply(
             session,
             content=content,
             model_name=_effective_model_name(turn),
-            token_count=(usage.completion_tokens if usage else 0) or estimate_tokens(content),
+            action=turn.game,
+            player=user_message,
+            memories=memories,
+            pov=turn.pov,
+            token_count=(usage.completion_tokens if usage else 0)
+            or estimate_tokens(content),
             latency_ms=latency_ms,
             usage=usage,
             estimated_input_tokens=turn.context.estimated_tokens,
@@ -1379,13 +1553,14 @@ def stream_reply(
             "lang": tr_settings.get("target_lang"),
         }
     translate_reply(db, session, message, notes)
-    remember_turn(
-        user_id=session.user_id,
-        session_id=session.id,
-        user_message=_display_message(user_message),
-        assistant_message=_display_message(message),
-        char_name=getattr(turn.card, "name", None),
-    )
+    if not (turn.pov and turn.pov.isolate):
+        remember_turn(
+            user_id=session.user_id,
+            session_id=session.id,
+            user_message=_display_message(user_message),
+            assistant_message=_display_message(message),
+            char_name=getattr(turn.card, "name", None),
+        )
 
     # ------------------------------------------------------------------
     #  ★ 生图：正文已经完整流给用户了，这里才开始画。

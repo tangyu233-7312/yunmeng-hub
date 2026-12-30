@@ -9,7 +9,7 @@ from sqlalchemy import update
 from app.core.exceptions import BadRequestError, ConflictError
 from app.db.models import NarrativeSession
 from app.narrative import sessions
-from . import core, world, director, planner
+from . import core, world, director, planner, archive
 
 
 class Command(BaseModel):
@@ -78,10 +78,50 @@ def unpack(session, *, with_slots=True):
     if not session.game_rev:
         raise BadRequestError("该会话没有启用游戏模式")
     return (
-        core.frozen_rules(session),
-        json.loads(session.game_json),
+        *core.gameplay(session),
         json.loads(session.game_slots_json or "{}") if with_slots else {},
     )
+
+
+def _story_art(r, interface):
+    """只下发资源名，和规则面板共用一份素材。未发现的地点在客户端按剧情解锁。"""
+    start = r.scenes.get(r.start) or r.scenes.get("default")
+    return {
+        "entry": r.dialogue_entry,
+        "open_world": r.open_world,
+        "currency": r.currency,
+        "cover": start.background if start else None,
+        "music": start.music if start else None,
+        "places": [
+            {
+                "id": k,
+                "name": p.name,
+                "info": p.terrain,
+                "x": p.x,
+                "y": p.y,
+                "hidden": p.hidden and k not in interface["map"],
+                "image": r.scenes[k].background if k in r.scenes else None,
+                "night": r.scenes[k].night if k in r.scenes else None,
+            }
+            for k, p in r.places.items()
+        ],
+        "people": [
+            {
+                "name": p.name,
+                "info": p.role,
+                "image": p.portrait,
+                **(
+                    {"where": interface["people"][k]["where"]}
+                    if r.open_world and k in interface["people"]
+                    else {}
+                ),
+                "hidden": k not in interface["people"]
+                and p.home in r.places
+                and r.places[p.home].hidden,
+            }
+            for k, p in r.people.items()
+        ],
+    }
 
 
 def view(session, *, resources=True, loaded=None):
@@ -91,6 +131,12 @@ def view(session, *, resources=True, loaded=None):
         scene = r.scenes.get("default")
     values = core.facts(s, r)
     interface = world.presentation(r, s, values)
+    if r.places and (r.landmarks or getattr(session,"npc_settings_json",None)):
+        from sqlalchemy.orm import object_session
+        from .. import world_history
+
+        db=object_session(session) if hasattr(session,"_sa_instance_state") else None
+        interface["local_history"]=world_history.local(db,session,r,s)
     art = scene.model_dump() if scene else {}
     if scene and scene.people:
         faces = [
@@ -105,10 +151,11 @@ def view(session, *, resources=True, loaded=None):
         "theme": r.theme.model_dump(),
         "meters": {k: m.model_dump() for k, m in r.stats.items()},
         "hud": r.hud or list(r.stats)[:5],
-        "state": s,
+        "state": archive.public_state(s),
         "facts": values,
         "world": interface,
         "scene": art,
+        **({"story": _story_art(r, interface)} if r.dialogue_entry else {}),
         "actions": [info for _, _, info in core.options(r, s, values=values)],
         "slots": {
             k: {f: snap[f] for f in ("title", "time", "turn", "location", "saved")}
@@ -118,7 +165,7 @@ def view(session, *, resources=True, loaded=None):
     }
 
 
-def snapshot(s, title):
+def snapshot(s, title, story=None):
     return {
         "title": title,
         "time": s["time"],
@@ -126,6 +173,7 @@ def snapshot(s, title):
         "location": s["location"],
         "saved": sessions.now().isoformat(timespec="seconds"),
         "data": s,
+        **({"story": json.loads(story)} if story else {}),
     }
 
 
@@ -134,13 +182,24 @@ def command(db, session, cmd):
         raise ConflictError("本局进度已改变，请刷新后再操作")
     if session.status != "active":
         raise BadRequestError("请先恢复已归档的会话")
-    r, s, slots = unpack(session, with_slots=cmd.op not in {"plan", "queue", "route"})
+    if not session.game_rev:
+        raise BadRequestError("该会话没有启用游戏模式")
+    r, s, store = archive.load(
+        session, db=db, query=cmd.text, actions=[cmd.action, *cmd.steps]
+    )
+    slots = (
+        json.loads(session.game_slots_json or "{}")
+        if cmd.op not in {"plan", "queue", "route"}
+        else {}
+    )
+    previous = json.loads(session.game_json)
     if cmd.op == "plan":
         return {"proposal": director.proposal(db, session, r, s, cmd)}
     if cmd.op == "route":
         return {"proposal": planner.plan_route(r, s, cmd.action, cmd.preference)}
     if cmd.op == "queue":
         return {"proposal": director.queue(r, s, cmd.steps, cmd.name)}
+    story = session.state_json if r.open_world else None
     if cmd.op == "track":
         planner.track_quest(r, s, cmd.action)
     elif cmd.op == "mark":
@@ -155,34 +214,54 @@ def command(db, session, cmd):
     elif cmd.op == "save":
         if cmd.slot == "auto":
             raise BadRequestError("自动存档由系统管理")
+        previous = store.store(s) if store else s
         slots[cmd.slot] = snapshot(
-            s,
+            previous,
             cmd.title.strip()
             or ("快速存档" if cmd.slot == "quick" else "存档 " + cmd.slot),
+            story,
         )
     elif cmd.op == "load":
         if cmd.slot not in slots:
             raise BadRequestError("这个存档位还是空的")
-        previous = s
-        s = slots[cmd.slot]["data"]
-        slots["auto"] = snapshot(previous, "读档前")
+        r, s, store = archive.load(
+            session, db=db, state=json.loads(core.dump(slots[cmd.slot]["data"]))
+        )
+        if r.open_world and "story" in slots[cmd.slot]:
+            session.state_json = core.dump(slots[cmd.slot]["story"])
+        slots["auto"] = snapshot(previous, "读档前", story)
     else:
-        slots["auto"] = snapshot(json.loads(session.game_json), "上一步")
+        slots["auto"] = snapshot(previous, "上一步", story)
         director.sequence(r, s, cmd.steps or [cmd.action], name=cmd.name.strip())
+        from .. import npc_clock
+
+        projects = npc_clock.direct(db, session, r, s, previous["time"], cmd.steps or [cmd.action])
+        if getattr(session,"npc_settings_json",None):
+            from .. import world_history
+
+            world_history.direct(db, session, r, s, previous, projects)
         if cmd.text.strip():
             s["log"][-1]["intent"] = cmd.text.strip()
-    play = core.dump(s)
+    compact = previous if cmd.op == "save" else (store.store(s) if store else s)
+    if "world_ref" in compact:
+        s["world_ref"] = compact["world_ref"]
+    play = core.dump(compact)
     while len(s["log"]) > 5 and len(play.encode()) > 250000:
-        s["log"] = s["log"][5:]
-        play = core.dump(s)
+        compact["log"] = s["log"] = s["log"][5:]
+        play = core.dump(compact)
     if len(play.encode()) > 400000:
         raise BadRequestError("游戏进度超出容量，请缩短变量或事件内容")
     # 使用同一份已校验进度生成返回值。若渲染失败，不提前提交交易。
     response = view(session, resources=False, loaded=(r, s, slots))
     response["rev"] = core.token()
     changes = {"game_rev": response["rev"], "last_active_at": sessions.now()}
-    if cmd.op != "save":
+    if cmd.op != "save" or play != session.game_json:
         changes["game_json"] = play
+    if r.dialogue_entry and cmd.op in {"load", "act"}:
+        from .turn import sync
+
+        sync(session, r, s, reset_choices=True)
+        changes["state_json"] = session.state_json
     if cmd.op in {"save", "load", "act"}:
         changes["game_slots_json"] = core.dump(slots)
     result = db.execute(

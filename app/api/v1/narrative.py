@@ -27,7 +27,7 @@ from collections.abc import AsyncIterator
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header, Query, Request, status
-from sqlalchemy import case, func, select
+from sqlalchemy import case, delete, func, select
 from fastapi.responses import StreamingResponse
 from loguru import logger
 from sqlalchemy.orm import Session
@@ -42,7 +42,7 @@ from app.core.exceptions import (
     MemoryStoreError,
     NotFoundError,
 )
-from app.db.models import LLMProvider, Message, NarrativeSession
+from app.db.models import LLMProvider, Message, NarrativeSession, StoryFact
 from app.db.mysql import session_scope
 from app.schemas.common import ApiResponse, Page
 from app.schemas.narrative import (
@@ -72,13 +72,14 @@ from app.schemas.narrative import (
     TranslateSettingsUpdate,
 )
 from app.narrative import display, engine, memory
+from app.narrative.npc_profiles import Network
 from app.narrative import anchors as anchors_mod
 from app.narrative import branch as branch_mod
 from app.narrative import state as state_mod
 from app.narrative import summary as summary_mod
 from app.narrative import translate as translate_mod
 from app.narrative import sessions as session_service
-from app.narrative import streaming
+from app.narrative import streaming, story_memory, npc
 from app.narrative.game import core as game_core
 from app.narrative.game import service as game_service
 from app.narrative.game.rules import Rules as GameRules
@@ -104,9 +105,22 @@ RequestKey = Annotated[str | None, Header(alias="Idempotency-Key", min_length=1,
 
 
 @router.get("/sessions/{session_id}/game", summary="读取本局玩法和进度")
-def game_view(session_id: int, db: DbSession, current_user: CurrentUser) -> ApiResponse[dict]:
+def game_view(
+    session_id: int, db: DbSession, current_user: CurrentUser, resources: bool = True,
+) -> ApiResponse[dict]:
     row = session_service.get_owned_session(db, current_user.id, session_id)
-    return ApiResponse.ok(game_service.view(row))
+    return ApiResponse.ok(game_service.view(row, resources=resources))
+
+
+@router.get("/sessions/{session_id}/game/discoveries",summary="分页查找本局的世界档案")
+def world_discoveries(
+    session_id:int, db:DbSession,current_user:CurrentUser,
+    q:str=Query("",max_length=100),kind:str=Query("",max_length=12),
+    before:int|None=Query(None,ge=0,le=9223372036854775807),limit:int=Query(32,ge=1,le=64)
+) -> ApiResponse[dict]:
+    from app.narrative.game.archive import browse
+    row=session_service.get_owned_session(db,current_user.id,session_id)
+    return ApiResponse.ok(browse(db,row,q=q,kind=kind,before=before,limit=limit))
 
 
 @router.post("/sessions/{session_id}/game", summary="执行游戏行动或存读档")
@@ -249,15 +263,22 @@ def _prompt_preview(db: Session, session) -> PromptInfo:
     """
     card, book = engine.load_card_and_book(db, session)
     history = engine.load_history(db, session.id)
+    pov = npc.prepare(db, session, session, card, history, npc.settings(session))
+    isolated=bool(pov and pov.isolate)
+    if isolated:
+        history=pov.history
+    story = story_memory.recall(db, session, history, card=card,pov=pov)
     # ★ 被「剧情总结」覆盖的那一块**不会**逐条发给模型（它们由前情提要代表），
     #   所以预览也必须把它们去掉 —— 否则预览里能看到、真实请求里没有，
     #   又是一次"预览与实际不一致"。
     visible_ids = {m.id for m in history}
-    history = summary_mod.filter_uncovered(session, history)
+    if not isolated:
+        history = summary_mod.filter_uncovered(session, history)
     # ★ 预设也要一起带上：不带的话预览会显示"内置装配"，
     #   而真正发请求时用的是预设 —— 又是一次"预览与实际不一致"。
     preset_row, preset_config = engine.resolve_preset(db, session)
     built = engine.build_session_prompt(
+        isolated=isolated,
         visible_ids=visible_ids,
         user_id=session.user_id,
         session_id=session.id,
@@ -272,18 +293,31 @@ def _prompt_preview(db: Session, session) -> PromptInfo:
         #   纯聊天没有状态协议；卡没定义状态栏时 render_for_prompt 返回空串
         #   （预览里也就不该出现一套它没用过的字段）。
         state_block=(
-            "" if session_service.is_pure_chat(session) else state_mod.render_for_prompt(session)
+            ""
+            if session_service.is_pure_chat(session)
+            else (
+                pov.projected_state(session)
+                if isolated
+                else state_mod.render_for_prompt(session)
+            )
         ),
         state_schema=state_mod.effective_schema(session),
         # ★ 锚点也要出现在预览里，否则"预览没有锚点、实际发了锚点"又是一次不一致
         anchors_block=(
-            "" if session_service.is_pure_chat(session) else anchors_mod.render_block(session) + game_core.context(session)
+            ""
+            if session_service.is_pure_chat(session)
+            else ("" if isolated else anchors_mod.render_block(session))
+            + (pov.prompt() if pov else "")
+            + story.prompt
+            + game_core.context(session)
         ),
         # ★ 翻译中间件的输出语言要求也要出现在预览里（否则"预览没有、实际发了"）
         translate_hint=translate_mod.prompt_hint(translate_mod.load_settings(session)),
         # ★ 插件同理：正则替换 / 提示词注入只作用于"发给模型的内容"，
         #   预览必须看到同样的结果，否则用户会以为插件没生效（或反过来）。
-        plugins=plugin_service.load_enabled(db, session.user_id, kinds=plugin_service.PROMPT_KINDS),
+        plugins=plugin_service.load_enabled(
+            db, session.user_id, kinds=plugin_service.PROMPT_KINDS
+        ),
         pure_chat=session_service.is_pure_chat(session),
     )
     info = PromptInfo.model_validate(built.prompt.to_dict())
@@ -469,6 +503,134 @@ def _recall_or_raise(result) -> None:
         )
 
 
+@router.post("/npc/validate", summary="校验可移植的人物档案与关系，不修改会话")
+def validate_network(payload: Network, current_user: CurrentUser) -> ApiResponse[dict]:
+    return ApiResponse.ok(payload.model_dump(exclude_none=True))
+
+
+@router.get("/npc/schema", summary="通用人物配置结构")
+def npc_schema(current_user: CurrentUser) -> ApiResponse[dict]:
+    return ApiResponse.ok(npc.Settings.model_json_schema())
+
+
+@router.get("/sessions/{session_id}/npc/social", summary="按观察者查阅关系和个人经历")
+def npc_social_panel(
+    session_id: int,
+    db: DbSession,
+    current_user: CurrentUser,
+    actor: str = Query("", max_length=48),
+    before: int | None = Query(None, gt=0, le=9223372036854775807),
+) -> ApiResponse[dict]:
+    from app.narrative import npc_social
+
+    room = session_service.get_owned_session(db, current_user.id, session_id)
+    pov = npc.overview(db, room)
+    return ApiResponse.ok(npc_social.inspect(db, room, pov, actor, before))
+
+
+@router.get("/sessions/{session_id}/npc", summary="人物视角设置和世界动态")
+def npc_panel(
+    session_id: int, db: DbSession, current_user: CurrentUser
+) -> ApiResponse[dict]:
+    room = session_service.get_owned_session(db, current_user.id, session_id)
+    return ApiResponse.ok(npc.panel(db, room))
+
+
+@router.put("/sessions/{session_id}/npc", summary="设置人物视角和离场活动")
+def npc_options(
+    session_id: int,
+    payload: npc.Settings,
+    db: DbSession,
+    current_user: CurrentUser,
+    reservation: Reservation,
+) -> ApiResponse[dict]:
+    room = session_service.get_owned_session(db, current_user.id, session_id)
+    if session_service.is_pure_chat(room):
+        raise BadRequestError("人物视角只适用于角色卡")
+    room.npc_settings_json = payload.model_dump_json()
+    db.commit()
+    return ApiResponse.ok(npc.panel(db, room))
+
+
+@router.get("/sessions/{session_id}/story-memory", summary="查阅剧情与人物记忆")
+def list_story_memory(
+    session_id: int,
+    db: DbSession,
+    current_user: CurrentUser,
+    q: str = Query("", max_length=100),
+    before: int | None = Query(None, gt=0, le=9223372036854775807),
+) -> ApiResponse[dict]:
+    room = session_service.get_owned_session(db, current_user.id, session_id)
+    return ApiResponse.ok(story_memory.browse(db, room, q, before))
+
+
+@router.put("/sessions/{session_id}/story-memory", summary="设置剧情记忆整理模式")
+def set_story_memory(
+    session_id: int,
+    payload: story_memory.Setting,
+    db: DbSession,
+    current_user: CurrentUser,
+    reservation: Reservation,
+) -> ApiResponse[dict]:
+    room = session_service.get_owned_session(db, current_user.id, session_id)
+    if session_service.is_pure_chat(room):
+        raise BadRequestError("剧情记忆适用于角色卡会话")
+    room.story_memory_mode = payload.mode
+    db.commit()
+    return ApiResponse.ok({"mode": payload.mode})
+
+
+@router.post(
+    "/sessions/{session_id}/story-memory/from-message/{message_id}",
+    summary="只整理选中的一轮历史对话",
+)
+def extract_old_memory(
+    session_id: int,
+    message_id: int,
+    db: DbSession,
+    current_user: CurrentUser,
+    reservation: Reservation,
+) -> ApiResponse[dict]:
+    room = session_service.get_owned_session(db, current_user.id, session_id)
+    if session_service.is_pure_chat(room):
+        raise BadRequestError("剧情记忆适用于角色卡会话")
+    reply = session_service.get_owned_message(db, room, message_id)
+    player = session_service.find_previous_user_message(db, room.id, reply.id)
+    if (
+        not player
+        or reply.role != "assistant"
+        or not reply.content.strip()
+        or reply.content.endswith("（回复中断）")
+        or reply.content == engine._ONLY_THINKING_PLACEHOLDER
+    ):
+        raise BadRequestError("请选择完整的角色回复，开场白与中断片段无法补记")
+    if story_memory.already_recorded(db, room, reply.id):
+        return ApiResponse.ok({"saved": 0, "notes": ["这轮已有记录，未重复调用模型"]})
+    # 主动补记只使用选中那一轮，不让旧叙事修改今天的任务和记忆。
+    ctx = story_memory.Recall(mode="all", query=player.content[:2000])
+    with engine.summary_adapter(db, room, {}) as model:
+        result = story_memory.extract(model, ctx, reply.content)
+    notes = []
+    saved = story_memory.persist(db, room, player, reply, result, notes)
+    db.commit()
+    return ApiResponse.ok({"saved": saved, "notes": notes})
+
+
+@router.delete(
+    "/sessions/{session_id}/story-memory/{row_id}", summary="忘记一件事及历次修订"
+)
+def forget_story_memory(
+    session_id: int,
+    row_id: int,
+    db: DbSession,
+    current_user: CurrentUser,
+    reservation: Reservation,
+) -> ApiResponse[dict]:
+    room = session_service.get_owned_session(db, current_user.id, session_id)
+    story_memory.forget(db, room, row_id)
+    return ApiResponse.ok({"deleted": True})
+
+
 def _memory_list_out(session, result, query: str) -> MemoryListOut:
     hits = [
         MemoryHitOut(
@@ -562,6 +724,8 @@ def clear_session_memories(
         raise MemoryStoreError(
             "清空本会话长期记忆失败（向量库不可用）", detail={"reason": error}
         )
+    db.execute(delete(StoryFact).where(StoryFact.session_id == session.id))
+    db.commit()
     logger.info(
         "清空本会话长期记忆 | user_id={} session_id={}", current_user.id, session.id
     )
@@ -585,7 +749,14 @@ def clear_memories(
     """
     error = memory.forget_all(current_user.id)
     if error:
-        raise MemoryStoreError("清空长期记忆失败（向量库不可用）", detail={"reason": error})
+        raise MemoryStoreError(
+            "清空长期记忆失败（向量库不可用）", detail={"reason": error}
+        )
+    sessions = select(NarrativeSession.id).where(
+        NarrativeSession.user_id == current_user.id
+    )
+    db.execute(delete(StoryFact).where(StoryFact.session_id.in_(sessions)))
+    db.commit()
     logger.info("清空长期记忆 | user_id={}", current_user.id)
     return ApiResponse.ok(
         {"user_id": current_user.id}, message="已清空全部长期记忆（对话记录不受影响）"
@@ -951,6 +1122,16 @@ def update_session_state(
     # ★ schema 也要带上：字段清单由卡/世界书定义，手动改同样只能改这张卡声明过的字段。
     state, notes = state_mod.normalize(payload.state, previous, schema)
     state = state_mod.ensure_shape(state, schema)
+    if session.game_rev:
+        from app.narrative.game.turn import fields
+
+        rules,progress = game_core.gameplay(session)
+        if rules.dialogue_entry:
+
+            locked = fields(rules, progress)
+            if any(k in state and state[k] != v for k, v in locked.items()):
+                notes.append("游戏管理的属性已按存档保留")
+            state.update({k: v for k, v in locked.items() if k in state})
     state_mod.save_state(session, state)
     session.timeline_warning = None
     db.commit()

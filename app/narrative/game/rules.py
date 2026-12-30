@@ -8,6 +8,7 @@ from typing import Annotated, Literal
 
 from pydantic import (
     BaseModel,
+    PrivateAttr,
     ConfigDict,
     Field,
     StringConstraints,
@@ -77,7 +78,17 @@ class Meter(Rule):
         return self
 
 
+LandmarkStatus = Literal["完好", "损毁", "在建", "拆除", "开放", "封闭", "营业", "停业", "有水", "干涸", "点亮", "熄灭"]
+
+
+class Landmark(Rule):
+    place: Key
+    name: Key
+    initial: LandmarkStatus
+
+
 class Effect(Rule):
+    landmarks: dict[Key, LandmarkStatus] = {}
     text: Text = ""
     add: dict[Key, Number] = {}
     set: dict[Path, Value] = {}
@@ -190,6 +201,8 @@ class Quest(Rule):
 class Person(Rule):
     name: Text
     role: Text = ""
+    personality: Text = ""
+    interests: Text = ""
     home: Key | None = None
     schedule: dict[
         Annotated[str, StringConstraints(pattern=r"^([0-9]|1[0-9]|2[0-3])$")], Key
@@ -254,8 +267,14 @@ class Venture(Rule):
 
 
 class Rules(Rule):
+    landmarks: dict[Key, Landmark] = Field(default_factory=dict, max_length=64)
+    _site_values: dict = PrivateAttr(default_factory=dict)
+    _social_values: dict[str, int] = PrivateAttr(default_factory=dict)
     version: Literal[1] = 1
     title: Text = ""
+    # 按卡启用。发现记录跟随本局存档，作者的初始规则保持冻结。
+    open_world: bool = False
+    dialogue_entry: Annotated[str, StringConstraints(max_length=24)] = ""
     opening: Text = ""
     theme: Style = Style()
     assets: dict[Key, str] = {}
@@ -287,11 +306,44 @@ class Rules(Rule):
     narration: Text = ""
     improvise: Key | None = None
 
+    @model_validator(mode="before")
+    @classmethod
+    def open_world_defaults(cls, raw):
+        """普通角色卡也能从一个地点开始。已有规则优先，缺少的基础能力按需补齐。"""
+        if not isinstance(raw, dict) or raw.get("open_world") is not True:
+            return raw
+        data = dict(raw)
+        data["dialogue_entry"] = data.get("dialogue_entry") or "进入世界"
+        if not isinstance(data.get("stats", {}), dict) or not isinstance(data.get("scenes", {}), dict) or not isinstance(data.get("places", {}), dict):
+            raise ValueError("属性、场景和地点应为对象")
+        if not data.get("places"):
+            origin = data.get("start") or next(iter(data.get("scenes") or {}), "origin")
+            if not isinstance(origin, str):
+                raise ValueError("开局地点必须是名称")
+            data["start"] = origin
+            data["places"] = {origin: {"name": "出发地"}}
+        elif not data.get("start"):
+            data["start"] = next(iter(data["places"]))
+        stats = dict(data.get("stats") or {})
+        for key, label, value in (("health", "体魄", 20), ("currency", "钱币", 30), ("attack", "武力", 2)):
+            if data.get(key):
+                continue
+            ref = "ow_" + key
+            data[key] = ref
+            stats.setdefault(ref, {"label": label, "start": value, **({"max": value} if key == "health" else {})})
+        data["stats"] = stats
+        return data
+
     @model_validator(mode="after")
     def validate_rules(self):
         from .world import validate
 
         validate(self)
+        seen = set()
+        for marker in self.landmarks.values():
+            if marker.place not in self.places or (marker.place, marker.name) in seen:
+                raise ValueError("地标须对应有效地点，同地点不得重名")
+            seen.add((marker.place, marker.name))
         if self.ventures and not self.currency:
             raise ValueError("自建产业需要指定 currency")
         if self.improvise and self.improvise not in self.actions:
@@ -362,6 +414,8 @@ class Rules(Rule):
         return self
 
     def validate_effect(self, effect):
+        if effect.landmarks.keys() - self.landmarks.keys():
+            raise ValueError("效果引用了未定义的地标")
         for place, bundle in effect.stock.items():
             if (
                 place not in self.places

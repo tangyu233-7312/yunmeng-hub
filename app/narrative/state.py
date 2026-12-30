@@ -560,12 +560,29 @@ MISSING_BLOCK_NOTE = (
 )
 
 
+# 只修复夹在汉字间、成对包住短词的未转义引号，如 半个"桐"字。
+# 不触碰分隔符、键、已有转义或不成对的引号。仍须通过完整 JSON 解析和字段校验。
+_INNER_QUOTE = re.compile(r'(?<=[一-鿿])"([一-鿿a-zA-Z0-9]{1,32})"(?=[一-鿿])')
+
+
+def _decode_state(raw_json: str) -> tuple[Any, bool]:
+    try:
+        return json.loads(raw_json), False
+    except json.JSONDecodeError:
+        fixed, count = _INNER_QUOTE.subn(r'「\1」', raw_json)
+        if not count:
+            raise
+        return json.loads(fixed), True
+
+
 def apply_reply_with_meta(
     session: Any,
     content: str,
     *,
     schema: dict[str, Any] | None = None,
     notify_missing: bool = True,
+    expire_suggestions: bool = False,
+    world_sink: list | None = None,
 ) -> tuple[str, list[str], dict[str, Any]]:
     """与 `apply_reply` 同一套逻辑，但**额外返回状态遥测**（给漂移曲线用）。
 
@@ -588,6 +605,8 @@ def apply_reply_with_meta(
 
     cleaned, raw_json = extract_state_block(content)
     active = active_schema
+    # 开场白使用角色卡声明的初始选项。后续只展示本回合的建议。
+    expire = expire_suggestions and schema_mod.has_action_suggestions(active)
 
     def _meta(payload: dict[str, Any]) -> dict[str, Any]:
         """遥测里**额外带上原始块文本**（`engine` 会把它单独落到 `messages.state_raw_json`）。
@@ -597,6 +616,10 @@ def apply_reply_with_meta(
         ★ 这个键由调用方 `pop` 掉，不会进 `state_meta_json`（漂移统计只认 counts/deviation）。
         """
         payload["raw"] = raw_json
+        if expire and (raw_json is None or payload.get("malformed")):
+            previous = load_state(session)
+            if previous.get("行动建议"):
+                save_state(session, {**previous, "行动建议": []})
         if card_hit is not None:
             # ★ 卡状态与系统状态**一起**交给落库点：在同一个事务里写完
             #   （见本函数上方关于"不能自己开连接"的说明）。
@@ -629,8 +652,8 @@ def apply_reply_with_meta(
         })
 
     try:
-        raw = json.loads(raw_json)
-    except ValueError as exc:
+        raw, repaired = _decode_state(raw_json)
+    except (ValueError, RecursionError) as exc:
         logger.warning(
             "状态块不是合法 JSON，本轮沿用上一轮 | session_id={} err={}",
             getattr(session, "id", None),
@@ -655,8 +678,14 @@ def apply_reply_with_meta(
             "fields_reported": 0,
         })
 
+    if world_sink is not None and "world" in raw:
+        world_sink.append(raw.pop("world"))
     previous = load_state(session)
+    if expire:
+        previous["行动建议"] = []
     state, notes = normalize(raw, previous, active)
+    if repaired:
+        notes.append("已修复模型状态文本中的成对引号，原始回包可在状态栏查看")
     state = ensure_shape(state, active)
     save_state(session, state)
     meta = _meta({

@@ -1042,6 +1042,8 @@ _GUARD_IMMERSION_TEXT = """[最高优先级 · 剧情不跑偏]
 - 不输出与剧情无关的元信息（写作建议、选项列表、"请问需要什么帮助"等）。
   **唯一的例外**：回复最末尾那个 `<state>{…}</state>` 状态块是系统要求的格式，必须照常输出。"""
 
+_LEGACY_IMMERSION_TEXT = _GUARD_IMMERSION_TEXT.rsplit("\n", 1)[0]
+
 
 def build_guard_config(min_reply_chars: int = DEFAULT_MIN_REPLY_CHARS) -> PromptPresetConfig:
     """内置守卫预设：没有用户预设时它就是"默认预设"。
@@ -1179,6 +1181,7 @@ class RenderRequest:
 
     post_history: str = ""
     """角色卡的尾注（post_history_instructions）。"""
+    requires_state: bool = False
 
     def latest_user_text(self) -> str:
         for item in reversed(self.history[-LAST_MESSAGE_SCAN_LIMIT:]):
@@ -1340,6 +1343,12 @@ def render_blocks(config: PromptPresetConfig, req: RenderRequest) -> RenderResul
                 world_emitted = True
         else:
             text = block.content.strip()
+            # 旧出厂正文缺少状态协议例外。只兼容原样保存的模板，不回写或覆盖自定义守卫。
+            if (
+                req.requires_state and block.identifier == BLOCK_GUARD_IMMERSION
+                and text == _LEGACY_IMMERSION_TEXT
+            ):
+                text = _GUARD_IMMERSION_TEXT
             if not text:
                 # ★ 主提示块是"软"的：它没写正文时回落到内置主提示 / 角色卡自定义提示词。
                 #   这一点很重要：它让"换个预设"不会突然丢掉角色卡作者写的 system_prompt。

@@ -17,6 +17,7 @@ class MessageOut(BaseModel):
     token_count: int = Field(default=0, description="本条消息占用的 token（估算或来自模型用量）")
     model_name: str | None = Field(default=None, description="生成它的模型名（用户消息为 null）")
     latency_ms: int | None = Field(default=None, description="模型响应耗时（毫秒）")
+    game_result: dict[str, Any] | None = Field(default=None, description="这一轮由游戏规则确认的行动、收支和检定")
     rolls: list[dict[str, Any]] = Field(
         default_factory=list,
         description="这条消息里掷出的骰点（骰子插件）："
@@ -230,6 +231,7 @@ class SessionDetail(BaseModel):
     """会话详情（含消息历史）。"""
 
     game_enabled: bool = False
+    game_revision: str | None = None
     id: int
     title: str
     status: Literal["active", "archived"]

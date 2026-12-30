@@ -475,9 +475,23 @@ def describe_fields(schema: dict[str, Any]) -> str:
     return "、".join(parts)
 
 
+def has_action_suggestions(schema: dict[str, Any]) -> bool:
+    return any(
+        f.get("name") == "行动建议" and f.get("type") == "list"
+        for f in schema.get("fields") or []
+    )
+
+
 def render_block(schema: dict[str, Any], state: dict[str, Any] | None) -> str:
     """渲染"当前状态"这一节（客观事实 + 字段说明 + 作者原文格式要求）。"""
-    body = json.dumps(state or {}, ensure_ascii=False, indent=2) if state else "{}"
+    # 建议没被玩家发送就不属于故事事实，避免上轮选项进入下一轮上下文。
+    if state and has_action_suggestions(schema):
+        state = {**state, "行动建议": []}
+    if state and schema.get("open_world"):
+        # 完整资源清单由游戏保管。只缩短提示词内的只读投影，绝不截短存档。
+        state = {k: v[-12:] if k in ("行囊","新路","同行") and isinstance(v,list) else v
+                 for k,v in state.items()}
+    body = json.dumps(state or {}, ensure_ascii=False, indent=None if schema.get("open_world") else 2) if state else "{}"
     lines = [
         "## 当前状态（每轮必须同步）",
         "（这是系统记录的**客观事实**，不是用户说的话；请与它保持一致。）",
@@ -523,10 +537,17 @@ def render_contract(schema: dict[str, Any]) -> str:
         "- **即使这一轮状态没有任何变化，也必须原样再输出一次** —— 不输出即视为格式错误；",
         "- 块内只写 JSON，不要写解释、不要用代码围栏包住它，也不要放在正文开头。",
     ]
+    if has_action_suggestions(schema):
+        lines.append(
+            "- 正文只写故事，禁写选项和元信息的规则仅针对正文。正文之后另起一行写存档，"
+            "它只给游戏界面读取。必须在 </state> 后才能结束回复。"
+            "行动建议每轮重写为三句不同的第一人称短句。字符串内引用原话使用「」。"
+        )
+    extra = "、world（本轮新发现数组，无则 []）" if schema.get("open_world") else ""
     if not schema.get("description"):
         lines.insert(
             1,
-            f"- 状态 JSON 的字段只能是：{describe_fields(schema)}"
+            f"- 状态 JSON 的字段只能是：{describe_fields(schema)}{extra}"
             "（没有变化的字段也要原样写上，不要新增别的字段）。",
         )
     return "\n".join(lines)

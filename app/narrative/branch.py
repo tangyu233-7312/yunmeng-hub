@@ -379,6 +379,8 @@ def fork(
         summary_settings_json=source.summary_settings_json,
         summary_history_json=source.summary_history_json,
         memory_anchors_json=source.memory_anchors_json,
+        story_memory_mode=source.story_memory_mode,
+        npc_settings_json=source.npc_settings_json,
         translate_settings_json=source.translate_settings_json,
         # ---- 世界线元信息 ----
         branch_group_id=gid,
@@ -403,6 +405,12 @@ def fork(
         new.checkpoint_json = timeline.remap(old.checkpoint_json, mapping)
     summary.clip_history(twin, prefix, mapping)
     timeline.restore_state(db, twin, copies[-1].checkpoint_json)
+    from . import story_memory, npc
+    npc.copy_branch(db,source,twin,mapping)
+    story_memory.copy_branch(db,source,twin,mapping)
+    if twin.game_rev:
+        from .game.archive import copy_branch
+        copy_branch(db,source,twin)
 
     # 主线自己也要登记进组（可能它是迁移前建的、branch_group_id 还是 NULL）
     if source.branch_group_id is None:

@@ -150,6 +150,8 @@ CREATE TABLE narrative_sessions (
 	summary_to_round INTEGER COMMENT '这份总结覆盖到第几轮（也是下次从哪继续的依据）',
 	summary_settings_json MEDIUMTEXT COMMENT '记忆总结设置 JSON（见 app/narrative/summary.py 的 default_settings）',
 	summary_history_json MEDIUMTEXT COMMENT '总结的历史版本 JSON 数组（恢复上一次用）',
+	npc_settings_json MEDIUMTEXT COMMENT '人物独立视角与离场活动设置',
+	story_memory_mode VARCHAR(12) COMMENT '剧情记忆模式，旧会话默认关闭',
 	memory_anchors_json MEDIUMTEXT COMMENT '记忆锚点 JSON 数组（用户手写，固定注入、永不折叠）',
 	translate_settings_json MEDIUMTEXT COMMENT '翻译中间件设置 JSON（见 app/narrative/translate.py 的 DEFAULT_SETTINGS）',
 	game_rev VARCHAR(32) COMMENT '游戏进度版本',
@@ -218,3 +220,113 @@ CREATE TABLE messages (
 	FOREIGN KEY(session_id) REFERENCES narrative_sessions (id) ON DELETE CASCADE
 )COMMENT='消息表';
 CREATE INDEX ix_messages_session_id_id ON messages (session_id, id);
+
+CREATE TABLE world_entries (
+	session_id BIGINT NOT NULL,
+	line VARCHAR(32) NOT NULL,
+	number BIGINT NOT NULL,
+	born BIGINT NOT NULL,
+	until BIGINT,
+	kind VARCHAR(12) NOT NULL,
+	prefix VARCHAR(2) NOT NULL,
+	norm VARCHAR(192) NOT NULL,
+	site VARCHAR(192) NOT NULL,
+	pinned BOOL NOT NULL,
+	terms MEDIUMTEXT NOT NULL,
+	body MEDIUMTEXT NOT NULL,
+	progress MEDIUMTEXT NOT NULL,
+	PRIMARY KEY (session_id, line, number, born),
+	FOREIGN KEY(session_id) REFERENCES narrative_sessions (id) ON DELETE CASCADE
+)COMMENT='开放世界实体及其各版进度';
+CREATE INDEX ix_world_name ON world_entries (session_id, line, norm);
+CREATE INDEX ix_world_pins ON world_entries (session_id, line, pinned);
+CREATE INDEX ix_world_prefix ON world_entries (session_id, line, prefix);
+CREATE INDEX ix_world_site ON world_entries (session_id, line, site, number);
+CREATE INDEX ix_world_version ON world_entries (session_id, line, born);
+
+CREATE TABLE npc_experiences (
+	id BIGINT NOT NULL AUTO_INCREMENT,
+	session_id BIGINT NOT NULL,
+	reply_id BIGINT NOT NULL,
+	stamp BIGINT NOT NULL,
+	step BIGINT NOT NULL,
+	actor VARCHAR(48) NOT NULL,
+	other VARCHAR(48) NOT NULL,
+	affinity INTEGER NOT NULL,
+	trust INTEGER NOT NULL,
+	action VARCHAR(12) NOT NULL,
+	method VARCHAR(12) NOT NULL,
+	experience VARCHAR(180) NOT NULL,
+	intention VARCHAR(120) NOT NULL,
+	plan VARCHAR(100) NOT NULL,
+	origin VARCHAR(32),
+	PRIMARY KEY (id),
+	FOREIGN KEY(session_id) REFERENCES narrative_sessions (id) ON DELETE CASCADE,
+	FOREIGN KEY(reply_id) REFERENCES messages (id) ON DELETE CASCADE
+)COMMENT='人物各自的关系、动机与互动经历';
+CREATE INDEX ix_npc_experience_reply ON npc_experiences (reply_id);
+CREATE INDEX ix_npc_information ON npc_experiences (session_id, origin, actor);
+CREATE INDEX ix_npc_relations ON npc_experiences (session_id, actor, other, id);
+
+CREATE TABLE npc_turns (
+	reply_id BIGINT NOT NULL,
+	session_id BIGINT NOT NULL,
+	player_id BIGINT NOT NULL,
+	stamp BIGINT NOT NULL,
+	step BIGINT NOT NULL,
+	audience VARCHAR(48) NOT NULL,
+	event_json MEDIUMTEXT,
+	PRIMARY KEY (reply_id),
+	FOREIGN KEY(reply_id) REFERENCES messages (id) ON DELETE CASCADE,
+	FOREIGN KEY(session_id) REFERENCES narrative_sessions (id) ON DELETE CASCADE
+)COMMENT='会话内的听众和离场动态';
+CREATE INDEX ix_npc_audience ON npc_turns (session_id, audience, reply_id);
+CREATE INDEX ix_npc_stamp ON npc_turns (session_id, stamp);
+
+CREATE TABLE story_facts (
+	id BIGINT NOT NULL AUTO_INCREMENT,
+	session_id BIGINT NOT NULL,
+	reply_id BIGINT NOT NULL,
+	player_id BIGINT NOT NULL,
+	stamp BIGINT NOT NULL,
+	topic VARCHAR(32) NOT NULL,
+	actor VARCHAR(48) NOT NULL,
+	kind VARCHAR(8) NOT NULL,
+	status VARCHAR(8) NOT NULL,
+	detail VARCHAR(180) NOT NULL,
+	evidence VARCHAR(140) NOT NULL,
+	origin VARCHAR(32) COMMENT '消息传播链起点，不含原始文本',
+	learned_from VARCHAR(48),
+	speaker VARCHAR(12) NOT NULL,
+	occurred_minute BIGINT COMMENT '共同经历发生的游戏分钟',
+	participants_json VARCHAR(512) COMMENT '共同经历的实际在场者',
+	PRIMARY KEY (id),
+	FOREIGN KEY(session_id) REFERENCES narrative_sessions (id) ON DELETE CASCADE,
+	FOREIGN KEY(reply_id) REFERENCES messages (id) ON DELETE CASCADE
+)COMMENT='剧情与人物记忆，按会话、来源、版本隔离';
+CREATE INDEX ix_story_fact_actor ON story_facts (session_id, actor);
+CREATE INDEX ix_story_fact_stamp ON story_facts (session_id, stamp);
+CREATE INDEX ix_story_fact_time ON story_facts (session_id, actor, kind, occurred_minute);
+CREATE INDEX ix_story_fact_version ON story_facts (session_id, topic, id);
+CREATE INDEX ix_story_facts_reply_id ON story_facts (reply_id);
+
+CREATE TABLE world_changes (
+	id BIGINT NOT NULL AUTO_INCREMENT,
+	session_id BIGINT NOT NULL,
+	reply_id BIGINT,
+	stamp BIGINT NOT NULL,
+	minute BIGINT NOT NULL,
+	site VARCHAR(48) NOT NULL,
+	subject VARCHAR(48) NOT NULL,
+	status VARCHAR(12) NOT NULL,
+	source VARCHAR(8) NOT NULL,
+	origin VARCHAR(32),
+	PRIMARY KEY (id),
+	FOREIGN KEY(session_id) REFERENCES narrative_sessions (id) ON DELETE CASCADE,
+	FOREIGN KEY(reply_id) REFERENCES messages (id) ON DELETE CASCADE
+)COMMENT='地点沿革，游戏发生时间和存档提交版本独立';
+CREATE INDEX ix_change_object ON world_changes (session_id, site, subject, minute);
+CREATE INDEX ix_change_site ON world_changes (session_id, site, minute);
+CREATE INDEX ix_change_stamp ON world_changes (session_id, stamp);
+CREATE INDEX ix_change_time ON world_changes (session_id, minute);
+CREATE INDEX ix_world_changes_reply_id ON world_changes (reply_id);

@@ -7,6 +7,24 @@ from app.llm.schema import ChatMessage
 
 from app.narrative import presets
 
+@pytest.mark.parametrize(("needs_state", "custom", "has_exception"), [
+    (True, False, True),
+    (False, False, False),
+    (True, True, False),
+])
+def test_legacy_guard_exception_applies_only_to_unmodified_state_cards(
+    needs_state: bool, custom: bool, has_exception: bool
+) -> None:
+    config = presets.build_guard_config()
+    block = next(b for b in config.blocks if b.identifier == presets.BLOCK_GUARD_IMMERSION)
+    original = block.content.rsplit("\n", 1)[0] + ("\n自定义要求" if custom else "")
+    block.content = original
+    rendered = presets.render_blocks(config, presets.RenderRequest(requires_state=needs_state))
+    text = "\n".join(m.content for m in rendered.head())
+    assert ("<state>" in text) is has_exception
+    assert original in text and block.content == original
+
+
 SILLYTAVERN_SAMPLE = {
     "chat_completion_source": "deepseek",
     "temperature": 1.4,

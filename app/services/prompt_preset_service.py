@@ -144,7 +144,7 @@ def resolve_for_session(db: Session, session_row: Any) -> PromptPreset | None:
         return None
     preset_id = getattr(session_row, "prompt_preset_id", None)
     p = PromptPreset
-    stmt = select(p).options(load_only(p.id, p.name, p.source_format, p.config)).where(
+    stmt = select(p).options(load_only(p.id, p.name, p.source_format, p.config, p.is_builtin)).where(
         p.user_id == session_row.user_id
     )
     if preset_id:

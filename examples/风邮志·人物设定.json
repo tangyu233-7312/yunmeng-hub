@@ -1,0 +1,276 @@
+{
+  "autonomy": true,
+  "profiles": [
+    {
+      "name": "檀七",
+      "role": "试飞员",
+      "place": "鸣沙城",
+      "personality": "冲动好胜，欠下的人情一定要还。谈到家人时会隐瞒行踪。",
+      "interests": "保住试飞资格，找回姐姐，绝不容许别人拿飞手名单做交易。",
+      "goal": "追查失事航线和失踪飞手的下落。",
+      "discretion": 74,
+      "honesty": 56,
+      "loyalty": 89,
+      "secret": "",
+      "project": {
+        "hours": 3,
+        "stages": [
+          "抄出失事航线的风向记录",
+          "把航线图交到驿站"
+        ]
+      }
+    },
+    {
+      "name": "白蓑",
+      "role": "水师医者",
+      "place": "雨织寨",
+      "personality": "慢声细语，遇事先算能救几人。肯替病人做假证，也会追问证据。",
+      "interests": "药坊的水车和无籍病人的安全。",
+      "goal": "趁汛期前修好水车，留一条通往寨外的药路。",
+      "discretion": 92,
+      "honesty": 77,
+      "loyalty": 75,
+      "secret": "",
+      "project": {
+        "hours": 2,
+        "stages": [
+          "清理药坊水渠",
+          "修复水车",
+          "备好首批沿途伤药"
+        ]
+      }
+    },
+    {
+      "name": "燕泊舟",
+      "role": "船东的逃子",
+      "place": "鲸落港",
+      "personality": "好冒险，喜欢用一半实话试探买家。牵涉船工时会护短。",
+      "interests": "想要一条不归父亲管的船，也不能让港上的人失业。",
+      "goal": "用剩下的船契换材料，拆鲸网，把捕鲸船改成客船。",
+      "discretion": 39,
+      "honesty": 45,
+      "loyalty": 42,
+      "secret": "船厂愿意赊出一批木料，条件是有人拿完整船契作保。",
+      "project": {
+        "hours": 4,
+        "stages": [
+          "联系运药的水手",
+          "安排第一趟运药船"
+        ],
+        "after": "白蓑"
+      }
+    },
+    {
+      "name": "陆衡",
+      "role": "旷职的司历",
+      "place": "镜天台",
+      "personality": "寡言，十分看重旁证和日期。遇到会牵连旧友的案子往往拖延。",
+      "interests": "不想失去观星的机会，更怕旧案牵扯同窗。",
+      "goal": "查明那一夜星位与钟声的偏差。",
+      "discretion": 88,
+      "honesty": 69,
+      "loyalty": 70,
+      "secret": "",
+      "project": {
+        "hours": 4,
+        "stages": [
+          "复核夜间星位",
+          "给旧航图补上校时标记"
+        ],
+        "after": "檀七"
+      }
+    },
+    {
+      "name": "辛九",
+      "role": "换班的边军",
+      "place": "烬雪关",
+      "personality": "记性极好，看重承诺。对上官的说法一概要核对。",
+      "interests": "找回失踪同袍的名字，保住其家人的口粮。",
+      "goal": "核实最后一次点名的时辰和人数。",
+      "discretion": 64,
+      "honesty": 91,
+      "loyalty": 94,
+      "secret": "",
+      "project": {
+        "hours": 6,
+        "stages": [
+          "重查北关换班时刻",
+          "递交失踪名册的校时副本"
+        ],
+        "after": "陆衡"
+      }
+    },
+    {
+      "name": "苏引灯",
+      "role": "代书人",
+      "place": "百灯渡",
+      "personality": "见人说人话，爱听离奇故事。对泄露别人的私信有自己的底线。",
+      "interests": "维持街坊的信赖，攒钱赎回旧字模。",
+      "goal": "查清谁在冒用自己的落款。",
+      "discretion": 68,
+      "honesty": 47,
+      "loyalty": 53,
+      "secret": "近来有三封信模仿她的笔迹，落款里都少了同一笔。",
+      "project": {
+        "hours": 3,
+        "stages": [
+          "访遍旧纸行",
+          "整理街坊的笔迹样本"
+        ]
+      }
+    },
+    {
+      "name": "岑照夜",
+      "role": "天衡缉邮使",
+      "place": "无字库",
+      "personality": "讲规矩，喜欢做风险交换。只认可经得起当面对质的证词。",
+      "interests": "冬粮按期抵达。若弃城令被人篡改，自己也会受牵连。",
+      "goal": "找出弃城令的经手人。",
+      "discretion": 75,
+      "honesty": 66,
+      "loyalty": 43,
+      "secret": "",
+      "project": {
+        "hours": 8,
+        "stages": [
+          "对照边关文书",
+          "重启听证"
+        ],
+        "after": "辛九"
+      }
+    },
+    {
+      "name": "檀澜",
+      "role": "第十三州留守人",
+      "place": "洄州",
+      "personality": "看似冷淡，善于记住别人有意略过的细节。",
+      "interests": "让留守的每个人都有作决定的权利，也希望妹妹不要涉险。",
+      "goal": "核对退信和每一户留下的意愿。",
+      "discretion": 96,
+      "honesty": 70,
+      "loyalty": 90,
+      "secret": "",
+      "project": {
+        "hours": 12,
+        "stages": [
+          "分拣无人签收的信件",
+          "送出第一份住户意向册"
+        ]
+      }
+    }
+  ],
+  "links": [
+    {
+      "actor": "檀七",
+      "other": "白蓑",
+      "label": "受过她的救治，遇险会找她商量。",
+      "affinity": 41,
+      "trust": 56
+    },
+    {
+      "actor": "白蓑",
+      "other": "檀七",
+      "label": "救过的伤员，对她的冒失很不放心。",
+      "affinity": 33,
+      "trust": 9
+    },
+    {
+      "actor": "檀七",
+      "other": "燕泊舟",
+      "label": "为半张船契大吵过，仍佩服他的水性。",
+      "affinity": -8,
+      "trust": -35
+    },
+    {
+      "actor": "燕泊舟",
+      "other": "檀七",
+      "label": "她手里有半张船契，合作才有出路。",
+      "affinity": 14,
+      "trust": -19
+    },
+    {
+      "actor": "白蓑",
+      "other": "陆衡",
+      "label": "昔日同窗，曾帮他处理官卷。",
+      "affinity": 59,
+      "trust": 68
+    },
+    {
+      "actor": "陆衡",
+      "other": "白蓑",
+      "label": "信其医术，也担心她为救人冒太大的险。",
+      "affinity": 66,
+      "trust": 37
+    },
+    {
+      "actor": "燕泊舟",
+      "other": "白蓑",
+      "label": "新船若能跑药路，第一笔生意就有着落了。",
+      "affinity": 19,
+      "trust": 24
+    },
+    {
+      "actor": "白蓑",
+      "other": "燕泊舟",
+      "label": "怀疑船东家的人会借运药抬价。",
+      "affinity": -6,
+      "trust": -23
+    },
+    {
+      "actor": "辛九",
+      "other": "陆衡",
+      "label": "见过他半夜改动星位，点名疑案的关键人物。",
+      "affinity": -28,
+      "trust": -55
+    },
+    {
+      "actor": "陆衡",
+      "other": "辛九",
+      "label": "认得那个夜夜来核时的边军。",
+      "affinity": 10,
+      "trust": 16
+    },
+    {
+      "actor": "苏引灯",
+      "other": "檀七",
+      "label": "她总提前付邮资，从不许人看回信。",
+      "affinity": 31,
+      "trust": 33
+    },
+    {
+      "actor": "檀七",
+      "other": "苏引灯",
+      "label": "能代写申辩的熟人，嘴比笔快。",
+      "affinity": 23,
+      "trust": 2
+    },
+    {
+      "actor": "岑照夜",
+      "other": "檀澜",
+      "label": "她拒绝在听证会上签名，值得重查。",
+      "affinity": -18,
+      "trust": -47
+    },
+    {
+      "actor": "陆衡",
+      "other": "檀澜",
+      "label": "读过她的请愿书，敬重她的执着。",
+      "affinity": 49,
+      "trust": 46
+    },
+    {
+      "actor": "檀七",
+      "other": "檀澜",
+      "label": "多年没有音讯的姐姐。",
+      "affinity": 93,
+      "trust": 79
+    },
+    {
+      "actor": "檀澜",
+      "other": "檀七",
+      "label": "最牵挂的妹妹，担心她冲动误事。",
+      "affinity": 95,
+      "trust": 38
+    }
+  ]
+}

@@ -21,6 +21,7 @@ from tests.test_narrative import (
     make_session,
     make_provider,
     BASE,
+    CARDS,
     engine,
     _cleanup_user,
 )
@@ -538,6 +539,11 @@ def test_chat_browser(monkeypatch, tmp_path):
                 wait("!!document.querySelector('#btn-game-example')")
                 click("#btn-new")
                 wait("!!document.querySelector('#game-starter')")
+                assert not js("document.querySelector('#card-open-world').checked")
+                click("#card-open-world")
+                click("#game-check")
+                wait("document.querySelector('.draft-game')?.innerText.includes('出发地')")
+                click("#card-open-world")
                 click("#game-starter")
                 click("#game-check")
                 wait("!!document.querySelector('.draft-game select')")
@@ -558,6 +564,18 @@ def test_chat_browser(monkeypatch, tmp_path):
                 click("#btn-create")
                 wait("!!document.querySelector('.game-stage [data-free]')")
                 assert js("document.querySelector('.game-stage').matches(':modal')")
+                in_reach(".game-stage #composer-input")
+                click('.game-stage [data-dialogue]')
+                click('.game-stage [data-choice="survey"]')
+                assert js("document.querySelector('#composer-input').value==='查探古道'")
+                assert not js("!!document.querySelector('[data-run]')")
+                click('.game-stage [data-rules]')
+                js("document.querySelector('#composer-input').focus()")
+                key("Enter", "Enter", 13)
+                wait("!!document.querySelector('.game-stage [data-sequence]')")
+                assert js("document.querySelector('.game-stage').open")
+                click('.game-stage [data-back]')
+                draft("")
                 js("window.firstSky=document.querySelector('.gm-horizon')")
                 click('.game-stage [data-tab="市集"]')
                 click('.game-stage [data-choice="buy:herb"]')
@@ -690,6 +708,591 @@ def test_chat_browser(monkeypatch, tmp_path):
                 wait("document.querySelector('#btn-ms-run')?.disabled===false")
                 assert js("document.querySelector('#btn-ms-restore').disabled")
                 click(".modal .x-btn")
+                # AI 冒险沿用真实对话，选择、改写与撤销都不能产生模型请求或本地结算。
+                role_card = json.loads(
+                    (Path(__file__).parents[1] / "examples" / "风邮志·第十三州-AI.json").read_text("utf8")
+                )
+                reply = "檀七把纸摊在窗前。透过水印，你看见一枚鲸落港的旧戳。"
+                changed = "我不接这单，先请檀七把藏着落款的手拿开。"
+                next_line = "我想去找盖戳的那个人。"
+                result = http.post(CARDS + "/import", json={"card": role_card}, headers=u["headers"])
+                assert result.is_success, result.status_code
+                rp = make_session(http, u, result.json()["data"]["id"], p["id"], title="新风邮路")
+                assert rp["game_enabled"] and rp["game_revision"]
+                assert rp["state"]["体魄上限"] == rp["state"]["体魄"] == 26
+                c.send("Page.reload")
+                selector = f'.session-item[data-id="{rp["id"]}"]'
+                wait(f"!!document.querySelector('{selector}')")
+                click(selector)
+                wait("document.querySelector('.rp-scene')?.naturalWidth > 0")
+                wait("document.querySelectorAll('[data-suggestion]').length === 3")
+                wait("!!document.querySelector('.game-stage[open] .gm-thread #messages')")
+                assert js("document.querySelector('#messages').scrollTop===0")
+                assert js("document.querySelectorAll('#composer-input').length===1")
+                js("window.storyDraft=document.querySelector('#composer-input')")
+                click('.game-stage [data-choice=放鸢]')
+                assert js("window.storyDraft.value==='信鸢捎方'")
+                click('.game-stage [data-close]')
+                assert js("window.storyDraft===document.querySelector('#composer-input')")
+                assert js("window.storyDraft.value==='信鸢捎方'")
+                assert js("document.querySelector('.rp-return').textContent.includes('回到风邮路')")
+                draft("")
+                click(".rp-return")
+                in_reach(".game-stage #composer-input")
+                click('.game-stage [data-tab=人物]')
+                click('.game-stage [data-thought]')
+                assert js("window.storyDraft.value.includes('聊聊')")
+                click('.rp-undo')
+                click('.game-stage [data-tab=行动]')
+                click('.gm-conversation-head [data-act=memories]')
+                wait("!!document.querySelector('.modal #story-memory select:not(:disabled)')")
+                assert js("document.querySelector('#story-memory select').value==='off'")
+                js("""(()=>{const box=document.querySelector('#story-memory select');box.value='smart';box.dispatchEvent(new Event('change'))})()""")
+                wait("document.querySelector('#story-memory [data-explain]')?.innerText.includes('人际变化')")
+                assert http.get(f"{BASE}/{rp['id']}/story-memory",headers=u["headers"]).json()["data"]["mode"]=="smart"
+                js("""(()=>{const box=document.querySelector('#story-memory select');box.value='off';box.dispatchEvent(new Event('change'))})()""")
+                wait("document.querySelector('#story-memory [data-explain]')?.innerText.includes('关闭时')")
+                click('#story-memory .npc-config summary')
+                wait("!!document.querySelector('#story-memory [data-npc-save]:not(:disabled)')")
+                click('#story-memory [data-isolate]')
+                js("document.querySelector('#story-memory [data-life]').value='rules'")
+                click('#story-memory [data-npc-save]')
+                wait("document.querySelector('#story-memory [data-npc-status]')?.innerText.includes('独立视角 · 本地活动')")
+                click('#story-memory [data-isolate]')
+                js("document.querySelector('#story-memory [data-life]').value='off'")
+                click('#story-memory [data-npc-save]')
+                wait("document.querySelector('#story-memory [data-npc-status]')?.innerText.includes('共用视角 · 活动关闭')")
+                click('.modal .x-btn')
+                wait("!document.querySelector('dialog.modal-mask')")
+                click('.gm-conversation-head [data-act=settings]')
+                wait("!!document.querySelector('dialog.modal-mask[open] .modal')")
+                click('.modal .x-btn')
+                wait("!document.querySelector('dialog.modal-mask')")
+                before = len(FakeAdapter.script.get("requests", []))
+                in_reach("#composer-input")
+                click('[data-suggestion="0"]')
+                assert js("document.activeElement.id==='composer-input'")
+                assert js("document.querySelector('#composer-input').value") == rp["state"]["行动建议"][0]
+                click('[data-suggestion="1"]')
+                assert js("document.querySelector('#composer-input').value") == rp["state"]["行动建议"][1]
+                click(".rp-undo")
+                assert not js("document.querySelector('#composer-input').value")
+                draft("我还有一句话。")
+                click('[data-suggestion="2"]')
+                assert js("document.querySelector('#composer-input').value.startsWith('我还有一句话。')")
+                click(".rp-undo")
+                assert js("document.querySelector('#composer-input').value") == "我还有一句话。"
+                click('.game-stage [data-close]')
+                click('[data-panel="地图"]')
+                wait("!!document.querySelector('.rp-atlas button')")
+                click(".rp-atlas button")
+                assert js("document.querySelector('#composer-input').value.includes('鸣沙城')")
+                click(".rp-return")
+                resize(375, 812)
+                in_reach(".game-stage [data-tab=地图]")
+                click(".game-stage [data-tab=地图]")
+                wait("!!document.querySelector('.game-stage [data-route]')")
+                click(".game-stage [data-route]")
+                assert js("window.storyDraft.value.startsWith('我还有一句话。')")
+                assert js("window.storyDraft.value.includes('我前往')")
+                assert not js("document.querySelector('[data-rules]')?.getClientRects().length")
+                in_reach(".game-stage #messages")
+                assert js("document.querySelector('.game-stage').scrollWidth <= innerWidth")
+                in_reach("#composer-input")
+                in_reach("#btn-send")
+                assert js("document.querySelector('#chat-main').scrollWidth <= innerWidth")
+                draft(changed)
+                assert len(FakeAdapter.script.get("requests", [])) == before
+                assert http.get(f"{BASE}/{rp['id']}", headers=u["headers"]).json()["data"]["message_count"] == 1
+                FakeAdapter.script["stream"] = [
+                    reply, '<state>{"地点":"鲸落港","行动建议":["' + next_line + '"]}</state>'
+                ]
+                click("#btn-send")
+                # 模型误报了目的地，玩家没有出行，地点必须保持在实际位置。
+                wait("document.querySelector('.rp-list')?.textContent.includes('盖戳')")
+                wait("document.querySelector('.rp-location b')?.textContent==='鸣沙城'")
+                assert len(FakeAdapter.script["requests"]) == before + 1
+                request = FakeAdapter.script["requests"][-1]
+                assert changed in [m.content for m in request.messages if m.role == "user"]
+                assert any("风邮志" in m.content for m in request.messages if m.role == "system")
+                assert js("document.querySelector('.game-stage[open] #messages').innerText").count(reply) == 1
+                assert js("document.querySelector('.gm-place h3').textContent==='鸣沙城'")
+                assert http.get(f"{BASE}/{rp['id']}/game", headers=u["headers"]).json()["data"]["state"]["turn"] == 0
+                click('.game-stage [data-close]')
+                in_reach("#composer-input")
+                assert js("document.querySelector('#messages').innerText").count(reply) == 1
+                click(".rp-return")
+                in_reach(".game-stage #btn-send")
+                assert js("document.querySelectorAll('#messages').length===1")
+                assert js("document.querySelectorAll('[data-suggestion]').length") == 1
+                click('[data-suggestion="0"]')
+                assert js("document.querySelector('#composer-input').value") == next_line
+                FakeAdapter.script["stream"] = ["这次只回了一句，没有给出新选项。"]
+                click("#btn-send")
+                wait("document.querySelector('#messages').innerText.includes('没有给出新选项')")
+                wait("!!document.querySelector('.rp-choices:not([hidden]) [data-available]') && !document.querySelector('[data-suggestion]')")
+                in_reach("#composer-input")
+                draft("我想读完这封信。")
+                FakeAdapter.script["stream"] = [
+                    '<div><button data-draft="我抬头看向檀七。" onclick="alert(1)">抬头</button></div>'
+                ]
+                click("#btn-send")
+                button = "document.querySelector('#messages iframe')?.contentDocument?.querySelector('button[data-draft]')"
+                wait("!!" + button + " && !document.querySelector('.msg.pending')")
+                assert not js(button + ".hasAttribute('onclick')")
+                requests = len(FakeAdapter.script["requests"])
+                js(button + ".click()")
+                assert js("document.querySelector('#composer-input').value") == "我抬头看向檀七。"
+                assert len(FakeAdapter.script["requests"]) == requests
+                draft("")
+                click('.game-stage [data-tab=市集]')
+                click('.game-stage [data-choice="buy:油纸"]')
+                assert js("document.querySelector('#composer-input').value") == "买入 桐油纸"
+                assert len(FakeAdapter.script["requests"]) == requests
+                FakeAdapter.script["stream"] = [
+                    '商人收下四铢，告诉你前往海市的小路。<state>{"风铢":9999,'
+                    '"world":[{"kind":"place","name":"天外海市"},{"kind":"npc","name":"顾掌柜","at":"天外海市"}]}</state>'
+                ]
+                click("#btn-send")
+                wait("document.querySelector('.game-stage .story-result')?.innerText.includes('风铢 -4')")
+                wait("document.querySelector('.gm-hud').innerText.includes('32')")
+                wait("document.querySelector('.story-found')?.innerText.includes('天外海市')")
+                click(".game-stage [data-tab=探索]")
+                wait("document.querySelectorAll('.ow-entry').length===2")
+                click("[data-explore]")
+                assert js("document.querySelector('#composer-input').value.includes('探索')")
+                click(".rp-undo")
+                click(".ow-entry[data-kind=place] button")
+                assert js("document.querySelector('#composer-input').value==='我前往天外海市。'")
+                click(".rp-undo")
+                assert len(FakeAdapter.script["requests"]) == requests + 1
+                click('.game-stage [data-tab=行囊]')
+                wait("document.querySelector('.gm-content').innerText.includes('桐油纸 × 3')")
+                click('.game-stage [data-tab=地图]')
+                assert js("document.querySelector('.gm-map').innerText.includes('天外海市')")
+                click('.game-stage [data-route=鲸港]')
+                assert js("document.querySelector('#composer-input').value") == "我前往鲸落港。"
+                FakeAdapter.script["stream"] = ['船到了。<state>{"地点":"鸣沙城"}</state>']
+                click("#btn-send")
+                wait("document.querySelector('.gm-place h3')?.textContent==='鲸落港'")
+                wait("document.querySelector('.rp-location b')?.textContent==='鲸落港'")
+                click('.game-stage [data-tab=地图]')
+                wait("!!document.querySelector('.gm-here[data-marker=鲸港]')")
+                click('.game-stage [data-tab=行动]')
+                draft("我攻击铁蟹")
+                FakeAdapter.script["stream"] = ['铁钳砸在木板上。']
+                click("#btn-send")
+                wait("document.querySelector('.game-stage .story-die')?.textContent.includes('D20')")
+                wait("!!document.querySelector('.game-stage [data-available]')")
+                click(".game-stage [data-available]")
+                assert js("document.querySelector('#composer-input').value.length>0")
+                assert js("document.querySelectorAll('.story-result').length") == 3
+                assert len(FakeAdapter.script['requests']) == requests + 3
+                click(".rp-undo")
+                # 读档可以撤回战斗，探索条目留在当前存档中。
+                click('.game-stage [data-tab="存档"]')
+                click('.game-stage [data-load=auto]')
+                # 同一帧点击，覆盖请求在途时切面板的竞态。等对话和存档一起更新后再验收。
+                js("""(()=>{window.beforeLoad=document.querySelector('.game-stage');
+                    window.beforeLoad.querySelector('[data-confirm]').click();
+                    window.beforeLoad.querySelector('[data-tab=探索]').click()})()""")
+                wait("!window.beforeLoad.isConnected && !!document.querySelector('.game-stage[open] .gm-thread #messages')")
+                world = http.get(f"{BASE}/{rp['id']}/game",params={"resources":False},headers=u["headers"]).json()["data"]
+                assert not world["state"]["fight"] and len(world["state"]["discoveries"])==2
+                wait("document.querySelectorAll('.ow-entry').length===2")
+                assert js("!!document.querySelector('.game-stage #composer-input')")
+                assert len(FakeAdapter.script['requests']) == requests + 3
+                # 长局翻页、全文检索、从当前地图之外选择旧地点。
+                from tests.test_open_world import seed_archive
+
+                seed_archive(rp["id"],[[{"kind":"lore","name":f"灯塔记录{i}_{j}"} for j in range(8)] for i in range(5)])
+                c.send("Page.reload")
+                wait(f"!!document.querySelector('{selector}')")
+                click(selector)
+                wait("!!document.querySelector('.game-stage[open] .gm-thread #messages')")
+                click(".game-stage [data-tab=探索]")
+                wait("!!document.querySelector('.ow-pages button[data-page=next]:not(:disabled)')")
+                click(".ow-pages button[data-page=next]")
+                wait("document.querySelectorAll('.ow-entry').length===10")
+                assert js("document.querySelector('.ow-archive').innerText.includes('天外海市')")
+                click(".ow-pages button[data-page=prev]")
+                wait("document.querySelectorAll('.ow-entry').length===32")
+                js("""(()=>{const input=document.querySelector('[data-lookup]');
+                    input.value='天外';input.dispatchEvent(new Event('input',{bubbles:true}));
+                    const sel=document.querySelector('[data-ow-type]');sel.value='place';
+                    sel.dispatchEvent(new Event('change',{bubbles:true}))})()""")
+                wait("document.querySelectorAll('.ow-entry').length===1 && !!document.querySelector('.ow-entry[data-kind=place] button')")
+                click('.ow-entry[data-kind=place] button')
+                assert js("document.querySelector('#composer-input').value==='我前往天外海市。'")
+                assert len(FakeAdapter.script['requests']) == requests + 3
+                # 从旧的完整回复提取，查看原话，检索并单独忘记。
+                FakeAdapter.script["content"] = json.dumps({"facts":[{"who":"檀七","kind":"线索",
+                    "text":"檀七认出鲸落港旧戳","quote":"你看见一枚鲸落港的旧戳","status":"有效"}]}, ensure_ascii=False)
+                js("window.storyBefore=document.querySelector('.game-stage')")
+                click('.game-stage [data-act=remember-story]')
+                click('.modal-mask [data-ok]')
+                wait("!window.storyBefore.isConnected && !!document.querySelector('.gm-conversation-head [data-act=memories]')")
+                click('.gm-conversation-head [data-act=memories]')
+                wait("document.querySelector('.sf-note p')?.innerText.includes('鲸落港旧戳')")
+                js("document.querySelector('#story-memory input[type=search]').value='檀七'")
+                click('#story-memory [data-search]')
+                wait("!!document.querySelector('.sf-note summary')")
+                click('.sf-note summary')
+                assert js("document.querySelector('.sf-note blockquote').innerText.includes('你看见一枚鲸落港的旧戳')")
+                resize(390,844)
+                assert js("document.querySelector('#story-memory').scrollWidth<=document.querySelector('#story-memory').clientWidth+1")
+                click('#story-memory [data-forget]')
+                click('.modal-mask [data-ok]')
+                wait("document.querySelector('#story-memory [data-records]')?.innerText.includes('没有匹配')")
+                click('.modal .x-btn')
+                assert len(FakeAdapter.script['requests'])==requests+4
+                # 直接在对话里讲一个秘密，选择对象拟写转告，不替玩家发送。
+                resize(1280, 900)
+                assert http.put(
+                    f"{BASE}/{rp['id']}/npc",
+                    headers=u["headers"],
+                    json={"isolate": True, "life": "rules", "interval": 1},
+                ).is_success
+                draft("我只告诉檀七一个秘密：暗号是沉钟三响。")
+                FakeAdapter.script["stream"] = ["檀七听完，把护目镜拉了下来。"]
+                js("window.storyBefore=document.querySelector('.game-stage')")
+                click("#btn-send")
+                wait(
+                    "!window.storyBefore.isConnected && !!document.querySelector('.gm-conversation-head [data-act=memories]') && document.querySelector('#messages')?.innerText.includes('檀七听完') && !document.querySelector('.msg.pending')"
+                )
+                click(".gm-conversation-head [data-act=memories]")
+                wait("!!document.querySelector('.npc-share:not([hidden]) select')")
+                click(".npc-config summary")
+                wait("document.querySelectorAll('[data-npc-log] article').length>0")
+                resize(390, 844)
+                assert js(
+                    "document.querySelector('#story-memory').scrollWidth<=document.querySelector('#story-memory').clientWidth+1"
+                )
+                js("document.querySelector('.npc-share select').value='白蓑'")
+                click(".npc-share button")
+                wait(
+                    "document.querySelector('#composer-input')?.value.includes('转告给白蓑')"
+                )
+                assert js(
+                    "!document.querySelector('#composer-input').value.includes('沉钟三响')"
+                )
+                assert len(FakeAdapter.script["requests"]) == requests + 5
+                # 自主行动在幕后留下两种视角，接收者看不到发信者的意图。
+                social = {
+                    "isolate": True,
+                    "life": "ai",
+                    "interval": 1,
+                    "autonomy": True,
+                    "links": [{"actor": "檀七", "other": "白蓑", "trust": 55}],
+                }
+                assert http.put(
+                    f"{BASE}/{rp['id']}/npc", headers=u["headers"], json=social
+                ).is_success
+                FakeAdapter.script["content"] = json.dumps(
+                    {
+                        "other": "白蓑",
+                        "action": "误导",
+                        "reason": "保住邮路",
+                        "message": "沿着西街走",
+                    },
+                    ensure_ascii=False,
+                )
+                FakeAdapter.script["stream"] = ["你独自在巷子里听见风铃。"]
+                draft("我独自走进小巷。")
+                js("window.storyBefore=document.querySelector('.game-stage')")
+                click("#btn-send")
+                wait(
+                    "!window.storyBefore.isConnected && !!document.querySelector('.gm-conversation-head [data-act=memories]') && document.querySelector('#messages')?.innerText.includes('听见风铃') && !document.querySelector('.msg.pending')"
+                )
+                click(".gm-conversation-head [data-act=memories]")
+                wait("!!document.querySelector('.nn-ledger summary')")
+                click(".npc-config summary")
+                assert js(
+                    "document.querySelector('[data-network] [data-autonomy]').checked"
+                )
+                click(".nn-ledger summary")
+                wait(
+                    "document.querySelector('.nn-ledger')?.innerText.includes('保住邮路')"
+                )
+                assert js("document.querySelectorAll('.nn-edge').length>=2")
+                assert js(
+                    "document.querySelector('#story-memory').scrollWidth<=document.querySelector('#story-memory').clientWidth+1"
+                )
+                js(
+                    "(()=>{const el=document.querySelector('.nn-ledger select');el.value='白蓑';el.dispatchEvent(new Event('change'))})()"
+                )
+                wait(
+                    "document.querySelector('.nn-diary')?.innerText.includes('白蓑 对 檀七')"
+                )
+                assert not js(
+                    "document.querySelector('.nn-ledger').innerText.includes('保住邮路')"
+                )
+                # 从游戏内开启时间调度。快捷操作须保留玩家的最终发送权。
+                click("#story-memory [data-clock]")
+                assert js("document.querySelector('#story-memory [data-contact]').checked")
+                # 保留原有全员并行验收，再单独切回按需模式验证。
+                click("#story-memory [data-contact]")
+                js("document.querySelector('#story-memory [data-life]').value='rules'")
+                click("#story-memory [data-npc-save]")
+                wait("document.querySelectorAll('.nn-plans progress').length>=2")
+                assert js(
+                    "document.querySelector('#story-memory [data-rounds]').hidden"
+                )
+                count_before = len(FakeAdapter.script["requests"])
+                click("#story-memory [data-rest]")
+                wait(
+                    "document.querySelector('#composer-input')?.value==='我睡了一觉。'"
+                )
+                assert len(FakeAdapter.script["requests"]) == count_before
+                FakeAdapter.script["stream"] = ["醒来时，屋外已有渔船回港。"]
+                js("window.storyBefore=document.querySelector('.game-stage')")
+                click("#btn-send")
+                wait(
+                    "!window.storyBefore.isConnected && !!document.querySelector('.gm-conversation-head [data-act=memories]') && document.querySelector('#messages')?.innerText.includes('渔船回港')"
+                )
+                click(".gm-conversation-head [data-act=memories]")
+                wait(
+                    "document.querySelector('.nn-elapsed')?.textContent.includes('8小时')"
+                )
+                click("#story-memory .npc-config summary")
+                assert js("document.querySelector('.nn-plans progress').value>0")
+                assert js(
+                    "document.querySelector('#story-memory').scrollWidth<=document.querySelector('#story-memory').clientWidth+1"
+                )
+                assert len(FakeAdapter.script["requests"]) == count_before + 1
+                # 开启自主规划，现实浏览器里检查决策动机折叠以及多年的结果。
+                click("#story-memory [data-adaptive]")
+                assert js(
+                    "document.querySelector('#story-memory [data-long-reviews]').value==='1'"
+                )
+                js("document.querySelector('#story-memory [data-life]').value='ai'")
+                click("#story-memory [data-npc-save]")
+                wait("!!document.querySelector('#story-memory .nn-goal')")
+                click(".modal .x-btn")
+                FakeAdapter.script["content"] = json.dumps(
+                    {
+                        "action": "制定",
+                        "why": "用旧船救助迷航者",
+                        "plan": {
+                            "goal": "创办巡海队",
+                            "hours": 36,
+                            "stages": ["招募领航员", "组建岸防船队"],
+                        },
+                    },
+                    ensure_ascii=False,
+                )
+                FakeAdapter.script["stream"] = ["出关那天，岸边已经换了新的旗帜。"]
+                draft("我闭关三年。")
+                js("window.storyBefore=document.querySelector('.game-stage')")
+                click("#btn-send")
+                wait(
+                    "!window.storyBefore.isConnected && !!document.querySelector('.gm-conversation-head [data-act=memories]') && document.querySelector('#messages')?.innerText.includes('新的旗帜')"
+                )
+                click(".gm-conversation-head [data-act=memories]")
+                wait("!!document.querySelector('#story-memory .nn-reviews')")
+                click("#story-memory .npc-config summary")
+                assert js(
+                    "document.querySelector('.nn-plans').innerText.includes('创办巡海队')"
+                )
+                assert not js("document.querySelector('.nn-reviews').open")
+                assert not js(
+                    "document.querySelector('[data-npc-log]').innerText.includes('用旧船救助迷航者')"
+                )
+                click("#story-memory .nn-reviews summary")
+                assert js(
+                    "document.querySelector('.nn-reviews').innerText.includes('用旧船救助迷航者')"
+                )
+                assert js(
+                    "document.querySelector('#story-memory').scrollWidth<=document.querySelector('#story-memory').clientWidth+1"
+                )
+                assert len(FakeAdapter.script["requests"]) == count_before + 3
+                click("#story-memory [data-contact]")
+                click("#story-memory [data-npc-save]")
+                wait(
+                    "document.querySelector('.nn-time')?.innerText.includes('随剧情出场')"
+                )
+                assert js("document.querySelectorAll('.nn-seen').length>=2")
+                click("#story-memory [data-rest]")
+                wait(
+                    "document.querySelector('#composer-input')?.value==='我睡了一觉。'"
+                )
+                FakeAdapter.script["stream"] = ["清晨下起了细雨。"]
+                js("window.oldStage=document.querySelector('.game-stage')")
+                click("#btn-send")
+                wait(
+                    "!window.oldStage.isConnected && !!document.querySelector('.gm-conversation-head [data-act=memories]') && document.querySelector('#messages')?.innerText.includes('清晨下起了细雨')"
+                )
+                assert len(FakeAdapter.script["requests"]) == count_before + 4
+                draft("我问檀七，最近还好吗？")
+                place_name = js("document.querySelector('.gm-place h3').textContent")
+                FakeAdapter.script["stream"] = ["檀七刚修完风帆。"]
+                FakeAdapter.script["content"] = json.dumps(
+                    {
+                        "action": "坚持",
+                        "why": "按自己的节奏来",
+                        "life": "檀七修完了昨夜破损的风帆。",
+                        "shared": [
+                            {
+                                "with": ["白蓑"],
+                                "hours_ago": 2,
+                                "event": "在海堤共同救治了受伤的信鸢",
+                            },
+                            {
+                                "with": ["白蓑"],
+                                "hours_ago": 3,
+                                "event": f"在{place_name}合力点亮了灯塔",
+                            }
+                        ],
+                    },
+                    ensure_ascii=False,
+                )
+                js("window.oldStage=document.querySelector('.game-stage')")
+                click("#btn-send")
+                wait(
+                    "!window.oldStage.isConnected && !!document.querySelector('.gm-conversation-head [data-act=memories]') && document.querySelector('#messages')?.innerText.includes('檀七刚修完风帆')"
+                )
+                click(".gm-conversation-head [data-act=memories]")
+                wait(
+                    "document.querySelector('.nn-elapsed')?.textContent.includes('檀七')"
+                )
+                click("#story-memory .npc-config summary")
+                assert js(
+                    "Array.from(document.querySelectorAll('.nn-seen')).filter(e=>e.innerText.includes('上次出场')).length===1"
+                )
+                assert js(
+                    "document.querySelector('.nn-elapsed').innerText.includes('8小时')"
+                )
+                assert js(
+                    "document.querySelector('[data-npc-log]').innerText.includes('昨夜破损的风帆')"
+                )
+                assert js(
+                    "document.querySelector('#story-memory').scrollWidth<=document.querySelector('#story-memory').clientWidth+1"
+                )
+                # 两个观察者共用同一天的亲历事实。查看其他视角不触发出场。
+                click("#story-memory .nn-ledger summary")
+                for person in ("檀七", "白蓑"):
+                    js(
+                        f"(()=>{{const el=document.querySelector('.nn-ledger select');el.value='{person}';el.dispatchEvent(new Event('change'))}})()"
+                    )
+                    wait(
+                        "document.querySelector('.nn-shared')?.innerText.includes('共同救治了受伤的信鸢')"
+                    )
+                    assert js(
+                        "document.querySelector('.nn-shared small + strong').innerText.includes('白蓑')"
+                    )
+                    assert not js(
+                        "document.querySelector('.nn-shared').innerText.includes('按自己的节奏来')"
+                    )
+                assert js(
+                    "Array.from(document.querySelectorAll('.nn-seen')).filter(e=>e.innerText.includes('上次出场')).length===1"
+                )
+                assert js(
+                    "document.querySelector('#story-memory').scrollWidth<=document.querySelector('#story-memory').clientWidth+1"
+                )
+                click("#story-memory .nn-history summary")
+                assert js("document.querySelector('.nn-history').innerText.includes('灯塔')")
+                assert js("document.querySelector('.nn-history').innerText.includes('点亮')")
+                assert len(FakeAdapter.script["requests"]) == count_before + 6
+                click(".modal .x-btn")
+                click(".game-stage [data-tab=地图]")
+                wait("document.querySelector('.gm-local')?.innerText.includes('灯塔')")
+                assert js("document.querySelector('.gm-local').innerText.includes('点亮')")
+                assert js("document.querySelector('.gm-local').scrollWidth<=document.querySelector('.gm-local').clientWidth+1")
+                click(".game-stage [data-close]")
+                resize(1280, 900)
+                # 普通卡可以直接编辑独立人物和反向关系，再次进入时数据完整。
+                click('#nav [data-route="cards"]')
+                wait("!!document.querySelector('#btn-new')")
+                if js("document.querySelector('#f-game').checked"):
+                    click("#f-game")
+                click("#btn-new")
+                wait("!!document.querySelector('#card-network [data-autonomy]')")
+                js("document.querySelector('.modal [name=name]').value='港湾群像'")
+                click("#card-network [data-adaptive]")
+                assert js(
+                    "document.querySelector('#card-network [data-clock]').checked && document.querySelector('#card-network [data-autonomy]').checked"
+                )
+                click("#card-network .nn-sheet > summary")
+
+                def network_row(kind, **fields):
+                    click(f"#card-network [data-add={kind}]")
+                    for key, value in fields.items():
+                        sel = f"#card-network [data-row={kind}]:last-child [data-field={key}]"
+                        js(
+                            f"(()=>{{const el=document.querySelector('{sel}');el.value='{value}';el.dispatchEvent(new Event('input',{{bubbles:true}}))}})()"
+                        )
+
+                network_row("profile", name="沈禾", goal="救妹妹", honesty=39)
+                network_row("profile", name="陆砚", role="巡港员")
+                network_row("link", actor="沈禾", other="陆砚", label="旧友", trust=-44)
+                js(
+                    "document.querySelector('#card-network [data-stages]').value='修复灯具\\n公开时间表'"
+                )
+                js(
+                    "document.querySelector('#card-network [data-policy]').value='finish'"
+                )
+                click("#card-network [data-reverse]")
+                assert js(
+                    "document.querySelector('#card-network [data-row=link]:last-child [data-field=actor]').value==='陆砚'"
+                )
+                click(".modal #btn-save")
+                wait("!!document.querySelector('.shelf-name[title=港湾群像]')")
+                click(".shelf-item:has([title=港湾群像]) [data-act=edit]")
+                wait("document.querySelector('#card-network [data-autonomy]')?.checked")
+                assert js(
+                    "document.querySelector('#card-network [data-field=goal]').value==='救妹妹'"
+                )
+                assert js(
+                    "Array.from(document.querySelectorAll('#card-network [data-field=trust]'),el=>el.value).join(',')==='-44,0'"
+                )
+                assert not js("document.querySelector('#card-open-world').checked")
+                click("#card-network .nn-sheet > summary")
+                c.send(
+                    "Browser.setDownloadBehavior",
+                    behavior="allow",
+                    downloadPath=str(tmp_path),
+                )
+                click("#card-network [data-export-network]")
+                downloaded = tmp_path / "人物设定.json"
+                for _ in range(60):
+                    if downloaded.exists():
+                        break
+                    time.sleep(0.1)
+                exported = json.loads(downloaded.read_bytes())
+                assert set(exported) == {"autonomy", "profiles", "links"}
+                assert exported["profiles"][0]["honesty"] == 39
+                assert exported["profiles"][0]["goal_policy"] == "finish"
+                assert js("document.querySelector('#card-network [data-contact]').checked")
+                assert js(
+                    "document.querySelector('#card-network [data-adaptive]').checked"
+                )
+                assert js(
+                    "document.querySelector('#card-network [data-clock]').checked"
+                )
+                assert exported["profiles"][0]["project"]["stages"] == [
+                    "修复灯具",
+                    "公开时间表",
+                ]
+                assert [e["trust"] for e in exported["links"]] == [-44, 0]
+                js(
+                    "document.querySelector('#card-network [data-field=goal]').value='保留编辑内容'"
+                )
+                dom = c.send("DOM.getDocument")["root"]["nodeId"]
+                field = c.send(
+                    "DOM.querySelector",
+                    nodeId=dom,
+                    selector="#card-network [data-file]",
+                )["nodeId"]
+                for button, expected in (("cancel", "保留编辑内容"), ("ok", "救妹妹")):
+                    c.send(
+                        "DOM.setFileInputFiles", nodeId=field, files=[str(downloaded)]
+                    )
+                    wait("!!document.querySelector('.modal-mask [data-ok]')")
+                    click(f".modal-mask [data-{button}]")
+                    wait(
+                        f"document.querySelector('#card-network [data-field=goal]').value==='{expected}'"
+                    )
+                click(".modal-foot [data-close]")
                 click("#btn-logout")
                 wait("!!document.querySelector('#form-login')")
                 assert not js("!!document.querySelector('#hne-plugin-theme')")

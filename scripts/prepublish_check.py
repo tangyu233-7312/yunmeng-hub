@@ -72,8 +72,8 @@ TEXT_SUFFIXES = {
     ".py", ".js", ".ts", ".css", ".html", ".json", ".md", ".txt", ".yml", ".yaml",
     ".toml", ".ini", ".cfg", ".env", ".example", ".ps1", ".sh", ".sql", ".jsonl", ".cmd", ".bat", ".tsv", ".csv", ".spec", ".svg", ".psm1", ".mjs", ".cjs",
 }
-#: 单个文件最大扫描体积（超过就跳过，避免读进大二进制）
-MAX_SCAN_BYTES = 2 * 1024 * 1024
+# 含图片、音频的角色卡 JSON 常超过 2 MiB。只对文本应用此内存上限。
+MAX_SCAN_BYTES = 16 * 1024 * 1024
 
 
 def _git(root: Path, *args: str) -> str:
@@ -234,7 +234,7 @@ def _scan_tree(args: argparse.Namespace) -> dict:
         is_test_scope = rel.startswith(("tests/", "desktop/test/"))
         for label, pattern in SECRET_PATTERNS:
             for m in pattern.finditer(text):
-                line_no = text[: m.start()].count("\n") + 1
+                line_no = text.count("\n", 0, m.start()) + 1
                 # Reports are often shared: report locations, never credential values.
                 if _looks_like_placeholder(m.group(0)):
                     notes.append(f"疑似占位值（不算 BLOCKER）：{rel}:{line_no}")
@@ -251,11 +251,11 @@ def _scan_tree(args: argparse.Namespace) -> dict:
                     continue
                 if "@example.com" in hit or "@example.org" in hit:
                     continue
-                line_no = text[: m.start()].count("\n") + 1
+                line_no = text.count("\n", 0, m.start()) + 1
                 warns.append(f"{label}：{rel}:{line_no}")
         for name in names:
             if name in text:
-                line_no = text.index(name)
+                line_no = text.count("\n", 0, text.index(name)) + 1
                 # ★ 为什么这里是 BLOCKER 而不是 WARN：
                 #   `--name` 是用户**明确告诉我"这是我的真名"**的输入，它出现在待发布文件里
                 #   就是"使用痕迹"，不是"需要人工确认的疑似"。以前按 WARN 报，
@@ -263,7 +263,7 @@ def _scan_tree(args: argparse.Namespace) -> dict:
                 #   （本轮真的发生过：`docs/next-electron-and-github.md` 里写着真账号名）。
                 #   同理，这个关键词的**位置信息**不能进报告 —— 报告自己的措辞里也不能有这个真名。
                 blockers.append(
-                    f"出现指定关键词（真名等个人标识）：{rel}:{text[:line_no].count(chr(10)) + 1}"
+                    f"出现指定关键词（真名等个人标识）：{rel}:{line_no}"
                 )
 
     return {

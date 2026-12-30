@@ -411,7 +411,15 @@ def build_prompt(
     preset_meta: dict[str, Any] = {}
     depth_messages: list[Any] = []
 
-    # ★ 判据是"有没有**预设行**"，不是"有没有配置"：
+    # 守卫也能被设为默认或显式绑定。它只追加规则，仍需按原卡装配人设、世界书和尾注。
+    if getattr(preset, "is_builtin", False):
+        if preset_config is None:
+            from app.narrative import presets as presets_mod
+
+            preset_config = presets_mod.from_config(preset.config)
+        preset = None
+
+    # ★ 判据是"有没有**用户预设行**"，不是"有没有配置"：
     #   没绑任何预设的用户，preset 为 None 但 preset_config 里装着内置守卫规则
     #   （守卫是"追加"而不是"替代"）。那种情况必须**照旧走内置装配**，
     #   否则角色人设、世界书、记忆全都会被挤掉（改这里时真的踩过：
@@ -501,6 +509,7 @@ def build_prompt(
             history=history,
             user_name=user_name,
             builtin_main=builtin_main,
+            requires_state=bool(state_text),
         )
         if guard_text:
             builtin_main = (
@@ -554,6 +563,7 @@ def _guard_text_only(
     history: list[Any],
     user_name: str,
     builtin_main: str,
+    requires_state: bool,
 ) -> str:
     """只把预设里的**规则正文**渲染成一段文本（不给标记块喂内容）。
 
@@ -572,6 +582,7 @@ def _guard_text_only(
         memory_block="",
         builtin_main=builtin_main,
         post_history="",
+        requires_state=requires_state,
     )
     result = presets_mod.render_blocks(preset_config, req)
     return "\n\n".join(m.content for m in result.head() if m.content.strip())
@@ -613,6 +624,7 @@ def _apply_preset(
         memory_block=(recalled_memories or "").strip(),
         builtin_main=builtin_main,
         post_history=(getattr(card, "post_history_instructions", None) or "") if card else "",
+        requires_state=bool(state_block),
     )
     result = presets_mod.render_blocks(config, req)
 

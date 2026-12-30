@@ -16,6 +16,7 @@ narrative_sessions.message_count 是**冗余字段**，在写消息时一起维�
 
 from __future__ import annotations
 
+import json
 from datetime import datetime
 from typing import Any
 
@@ -381,7 +382,7 @@ def reading_query(session_id: int):
     return (
         select(Message)
         .options(defer(Message.checkpoint_json), defer(Message.request_key),
-                 defer(Message.state_meta_json), defer(Message.usage_json))
+                 defer(Message.usage_json))
         .where(Message.session_id == session_id)
         .order_by(Message.id.desc())
     )
@@ -409,7 +410,17 @@ def get_messages(
 
 
 def serialize_message(row: Message) -> MessageOut:
+    raw = getattr(row, "state_meta_json", None)
+    result = None
+    if raw and '"game"' in raw:
+        try:
+            meta = json.loads(raw)
+            if isinstance(meta, dict) and isinstance(meta.get("game"), dict):
+                result = meta["game"]
+        except (ValueError, RecursionError):
+            logger.warning("历史行动记录格式损坏 | message_id={}", row.id)
     return MessageOut(
+        game_result=result,
         id=row.id,
         role=row.role,
         content=row.content,
@@ -665,6 +676,7 @@ def serialize_detail(
     history_tokens = sum(m.token_count or 0 for m in summary_rows)
     return SessionDetail(
         game_enabled=bool(session.game_rev),
+        game_revision=session.game_rev,
         id=session.id,
         title=session.title,
         status=session.status,
@@ -881,7 +893,25 @@ def create_session(db: Session, user_id: int, payload) -> NarrativeSession:
     hne_ext = (extra.get("extensions") or {}).get("hne") if isinstance(extra, dict) else None
     from app.narrative.game.core import initialize
 
-    initialize(session, hne_ext)
+    game_rules = initialize(session, hne_ext)
+    if isinstance(hne_ext, dict) and "npc_life" in hne_ext:
+        from .npc import Settings as NpcSettings
+
+        try:
+            npc_config = NpcSettings.model_validate(hne_ext["npc_life"])
+        except ValueError:
+            raise BadRequestError("人物视角配置格式错误，请检查 npc_life") from None
+        # 导入卡可开启本地活动；额外的付费调用必须由玩家在本会话开启。
+        if npc_config.life == "ai":
+            npc_config.life = "rules"
+        # 长跳时增加推演次数也必须由玩家在会话里自行选择。
+        npc_config.long_reviews=1
+        session.npc_settings_json = npc_config.model_dump_json()
+    if game_rules and game_rules.open_world:
+        from .game.open_world import extend_schema
+
+        extend_schema(schema, game_rules)
+        state_mod.save_schema(session, schema)
     raw_initial = hne_ext.get("initial_state") if isinstance(hne_ext, dict) else None
     if isinstance(raw_initial, dict) and raw_initial:
         initial_state, _init_notes = state_mod.normalize(raw_initial, None, schema)
@@ -937,6 +967,12 @@ def create_session(db: Session, user_id: int, payload) -> NarrativeSession:
                 drift=diff if any(diff.values()) else None,
             )
 
+    if session.game_rev:
+        from .game import turn
+
+        if game_rules.open_world:
+            state_mod.save_state(session, state_mod.ensure_shape(state_mod.load_state(session), schema))
+        turn.sync(session, game_rules, json.loads(session.game_json))
     db.commit()
     db.refresh(session)
     logger.info(
@@ -1203,6 +1239,10 @@ def apply_message_edit(message: Message, text: str) -> None:
     message.translation_json = None
     message.rolls_json = None
     message.request_key = None
+    if message.checkpoint_json:
+        checkpoint = json.loads(message.checkpoint_json)
+        if checkpoint.pop("action", None) is not None:
+            message.checkpoint_json = json.dumps(checkpoint, ensure_ascii=False)
 
 
 def update_user_message(

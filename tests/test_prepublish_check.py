@@ -47,6 +47,14 @@ def _scan(
     return checker.scan(args)
 
 
+def test_embedded_card_is_scanned_through_end_without_echoing_identity(tmp_path: Path) -> None:
+    marker = "虚构的私人署名"
+    card = '{"image":"' + "A" * (2 * 1024 * 1024) + '",\n"author":"' + marker + '"}'
+    report = _scan(tmp_path, {"examples/large.json": card}, names=[marker])
+    assert any("examples/large.json:2" in item for item in report["blockers"])
+    assert marker not in str(report)
+
+
 def test_real_looking_key_outside_tests_is_a_blocker(tmp_path: Path) -> None:
     """源码里出现高熵密钥 → BLOCKER（这条是闸门的核心价值）。"""
     result = _scan(

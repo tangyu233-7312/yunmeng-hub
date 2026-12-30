@@ -3,6 +3,9 @@ import { api } from 'hne/api';
 import { sections, showWorld } from 'hne/game-world';
 import { esc, mountRich } from 'hne/ui';
 import { glyph, landscape } from 'hne/game-art';
+import { bindArchive, chatBridge, conversationHeader, storyHud, storyPanel } from 'hne/game-story';
+
+const views = new WeakMap();
 
 const time = (t) =>
   `第 ${Math.floor(t / 1440) + 1} 日　${String(Math.floor(t / 60) % 24).padStart(2, '0')}:${String(t % 60).padStart(2, '0')}`;
@@ -77,7 +80,7 @@ function choices(steps) {
     <button data-append type="button">加入计划</button></label>`;
 }
 
-function layout(stage, g) {
+function layout(stage, g, detail) {
   stage.innerHTML = `<div class="gm-wrap">
     <aside class="gm-rail">
       <div class="gm-mast"><div class="gm-brandmark">${glyph('行动', 29)}</div><h2>${esc(g.title)}</h2></div>
@@ -91,7 +94,18 @@ function layout(stage, g) {
         <div class="gm-place"><div><small class="gm-clock"></small><h3></h3></div>
         <div class="gm-hud"></div></div>
       </div>
-      <div class="gm-body"><div role="status" class="gm-feedback"></div><div class="gm-content"></div></div>
+      ${conversationHeader(detail)}
+      <div class="gm-body">
+        <div class="gm-panel-title"><span></span><button type="button" data-dismiss>回到剧情　×</button></div>
+        <div role="status" class="gm-feedback"></div><div class="gm-content"></div>
+      </div>
+      <div class="gm-dock">
+        <div class="gm-switch">
+          ${btn('dialogue', '', '剧情对话')}${btn('rules', '', '规则操作')}
+          <span class="gm-plans">${btn('plan', 'local', '本地推演')}${g.hasModel ? btn('plan', 'ai', 'AI 推演') : ''}</span>
+          <span class="gm-dock-status" role="status"></span>
+        </div>
+      </div>
     </main>
   </div>`;
 }
@@ -274,7 +288,11 @@ function setupMedia(stage) {
   };
 }
 
-export function mountGame(main, detail) {
+export function mountGame(main, detail, { resume = false, signal, refresh } = {}) {
+  // 同一会话收到下一轮时复用素材与面板，版本变化后重新读取游戏。
+  const last = views.get(main);
+  const view = resume && last?.id === detail.id ? last : { id: detail.id };
+  views.set(main, view);
   const entry = main.querySelector('#game-enter');
   const stage = document.createElement('dialog');
   stage.className = 'game-stage';
@@ -284,16 +302,16 @@ export function mountGame(main, detail) {
   const media = setupMedia(stage);
   const url = '/narrative/sessions/' + detail.id + '/game';
   const key = 'hne.game.read.' + detail.id;
-  let g,
+  let g = view.game?.rev === detail.game_revision ? view.game : null,
     busy = false,
-    tab = '行动',
+    tab = view.tab || '行动',
+    pendingTab = '',
     selected,
     confirm,
-    message = '',
-    draft = '';
-  let remote = false,
-    audioOn = false,
-    zoom = 100;
+    message = '';
+  let remote = !!view.remote,
+    audioOn = !!view.audio,
+    zoom = view.zoom || 100;
   let proposal = null,
     businessName = '',
     voice = null;
@@ -304,11 +322,33 @@ export function mountGame(main, detail) {
   const nameBox = () => `<label class="gm-name">产业名称（可选）
     <input maxlength="24" data-business value="${esc(businessName)}" placeholder="给新产业取名">
     </label>`;
-  const freeInput = () => `<div class="gm-free">
-    <input data-free maxlength="500" aria-label="自由行动" placeholder="自拟行动，可用「然后」连接多个动作" value="${esc(draft)}"/>
-    ${btn('plan', 'local', '本地推演')}
-    ${detail.provider ? btn('plan', 'ai', 'AI 推演') : ''}
-    </div>`;
+  // 移动原生编辑器，草稿、输入法、停止、配置模型和发送校验只有一份。
+  const { input, move } = chatBridge(main, stage, detail);
+  let dialogue = view.dialogue ?? !!main.querySelector('.rp-choices');
+  const showThread = () => stage.removeAttribute('data-panel-open');
+  function fill(text) {
+    showThread();
+    main.dispatchEvent(new CustomEvent('hne-draft', { detail: text }));
+  }
+
+  function choiceDraft(id) {
+    const option = g.actions.find(a => a.id === id);
+    if (option) fill(option.label);
+  }
+
+  function attachComposer() {
+    const dock = stage.querySelector('.gm-dock');
+    if (!dock || stage.hidden) return;
+    move(true, dialogue);
+    dock.querySelector('.gm-switch').hidden = !!g.story;
+    dock.querySelector('[data-dialogue]').setAttribute('aria-pressed', String(dialogue));
+    dock.querySelector('[data-rules]').setAttribute('aria-pressed', String(!dialogue));
+    dock.querySelector('.gm-plans').hidden = dialogue;
+    dock.querySelector('.gm-dock-status').textContent = dialogue
+      ? (detail.provider ? '点击行动填入草稿' : '可先写草稿，再配置模型')
+      : 'Enter 本地推演，点发送与模型对话';
+  }
+
   const resource = (id) => {
     const src = id && Object.hasOwn(g.assets, id) ? g.assets[id] : '';
     return src && (remote || src.startsWith('data:')) ? src : '';
@@ -349,12 +389,17 @@ export function mountGame(main, detail) {
       boundRevision = g.rev;
     }
     const { scene, state: s, theme: t } = g;
+    if (g.story) dialogue = true;
+    const story = g.story;
+    const current = detail.state || {};
     const tabs = sections(g);
-    if (!tabs.includes(tab)) tab = '行动';
+    Object.assign(view, { game: g, tab, dialogue, remote, audio: audioOn, zoom });
+    if (!tabs.includes(tab)) view.tab = tab = '行动';
     const item = g.actions.find((a) => a.id === selected);
     stage.dataset.page = tab === '行动' ? 'scene' : 'panel';
     const last = s.log.at(-1);
     const ops = g.actions.filter((a) => a.group === tab && !a.hidden);
+    const notes = story ? storyPanel(g, tab, current, resource) : null;
     let panel;
     if (confirm) {
       panel = `<h3>${confirm.op === 'load' ? '读取' : '覆盖'}「${slots[confirm.slot]}」？</h3>
@@ -363,7 +408,7 @@ export function mountGame(main, detail) {
     } else if (proposal) {
       const steps = proposal.steps;
       panel = `<h3>${proposal.route ? '行程预览' : '行动预览'}</h3>${routeSummary(proposal.route)}
-        ${proposal.typed ? '<p>' + esc(draft) + '</p>' : ''}
+        ${proposal.typed ? '<p>' + esc(proposal.typed) + '</p>' : ''}
         ${steps.map((a, i) => `<article><b>${i + 1}　${esc(a.label)}</b><small>${esc([proposal.route ? a.description : '', details(a)].filter(Boolean).join(' · '))}</small>${test(a.check)}</article>`).join('')}
         ${steps.some((a) => a.id.startsWith('build:')) ? nameBox() : ''}
         ${choices(proposal.following)}
@@ -376,13 +421,25 @@ export function mountGame(main, detail) {
         <div class="gm-tools">${btn('back', '', '返回')}
         ${item.disabled || item.check || item.hidden ? '' : btn('queue', item.id, '加入计划')}
         ${item.disabled ? '' : btn('run', item.id, item.check ? '掷骰行动' : '确认行动', 'gm-primary')}</div>`;
+    } else if (story && tab === '行动') {
+      panel = trackers(g) + showWorld(g, tab, zoom, resource)
+        + actionGrid(ops.filter(a => !a.disabled)) + (s.fight ? '' : notes);
+    } else if (story && tab === '地图') {
+      panel = showWorld({ ...g, drafting: true }, tab, zoom, resource);
+      if (s.discovery_count > (s.discoveries?.length || 0)) {
+        panel += '<div class="gm-tools"><small>当前仅显示相关地点</small><button type="button" data-tab="探索">查找全部发现</button></div>';
+      }
+    } else if (story && notes !== null) {
+      const record = tab === '行记' ? journal(g)
+        : ['任务', '见闻'].includes(tab) ? showWorld(g, tab, zoom, resource) : '';
+      panel = record + actionGrid(ops) + notes;
     } else if (tab === '状态') {
       panel = statPanel(g);
     } else if (tab === '存档') panel = storage(g);
     else if (tab === '行记') panel = journal(g);
     else if (tab === '偏好') {
       panel = `<p>外部资源会连接卡片指定的站点。本局默认仅加载内嵌资源。朗读只使用设备本地语音。</p>
-      <p>本地推演按行动名称与别名匹配。AI 推演和 AI 演绎会把行动与相关游戏资料发给会话模型，使用模型额度。</p>
+      <p>${story ? '发送后会按实际行动自动赶路、交易或检定。复杂行动可能多调用一次会话模型来选择操作。询价、问路不结算。' : '本地推演按行动名称与别名匹配。AI 推演和 AI 演绎会把行动与相关游戏资料发给会话模型，使用模型额度。'}</p>
       ${btn('remote', '', remote ? '停用外部资源' : '允许外部资源')} ${btn('audio', '', audioOn ? '关闭声音' : '开启声音')}`;
     } else {
       const useScene = tab === '行动';
@@ -394,10 +451,10 @@ export function mountGame(main, detail) {
         ${last?.prose ? '<p class="gm-prose">' + esc(last.prose) + '</p>' : ''}`
           : ''
       }
-        ${showWorld(g, tab, zoom, resource)}${actionGrid(ops)}${useScene ? freeInput() : ''}`;
+        ${showWorld(g, tab, zoom, resource)}${actionGrid(ops)}`;
     }
     if (!stage.querySelector('.gm-wrap')) {
-      layout(stage, g);
+      layout(stage, { ...g, hasModel: Boolean(detail.provider) }, detail);
       stage.style.setProperty('--gm-bg', t.surface);
       stage.style.setProperty('--gm-text', t.ink);
       stage.style.setProperty('--gm-gold', t.accent);
@@ -422,10 +479,22 @@ export function mountGame(main, detail) {
       if (active) b.setAttribute('aria-current', 'page');
       else b.removeAttribute('aria-current');
     }
+    attachComposer();
+    stage.querySelector('.gm-panel-title span').textContent = tab === '行动' ? (s.fight ? '战斗行动' : '可选行动') : tab;
     paintScene(stage, g, resource, remote, old);
+    if (story) storyHud(stage, current, g);
     stage.querySelector('.gm-feedback').textContent = message;
     const content = stage.querySelector('.gm-content');
     content.innerHTML = panel;
+    if (story && tab === '探索') bindArchive(content, g, url, signal);
+    if (story && tab === '地图') {
+      const box = content.querySelector('.gm-viewport');
+      const marker = content.querySelector('.gm-here');
+      if (box && marker) {
+        box.scrollLeft = marker.offsetLeft - box.clientWidth / 2;
+        box.scrollTop = marker.offsetTop - box.clientHeight / 2;
+      }
+    }
     const select = content.querySelector('[data-priority]');
     if (select) select.value = priority;
     const template = content.querySelector('.gm-html');
@@ -441,6 +510,8 @@ export function mountGame(main, detail) {
     stopVoice();
     stage.close();
     stage.hidden = true;
+    move(false, false);
+    showThread();
     media.stop();
     try {
       sessionStorage.setItem(key, '1');
@@ -458,7 +529,8 @@ export function mountGame(main, detail) {
       busy = true;
       stage.innerHTML = '<div class="gm-body">载入存档中…</div>';
       try {
-        g = await api.get(url);
+        g = await load();
+        if (!stage.isConnected) return;
       } catch (e) {
         stage.innerHTML = `<div class="gm-body">${esc(e.message)} ${btn('close', '', '回到对话')}</div>`;
         return;
@@ -470,9 +542,16 @@ export function mountGame(main, detail) {
       proposal = null;
       if (action.startsWith('panel:') && sections(g).includes(action.slice(6))) {
         tab = action.slice(6);
+        if (tab === '行动') dialogue = true;
+        stage.toggleAttribute('data-panel-open', tab !== '行动');
         selected = confirm = null;
         message = '';
         render();
+        return;
+      }
+      if (dialogue && g.actions.some(a => a.id === action)) {
+        render();
+        choiceDraft(action);
         return;
       }
       selected = g.actions.find((a) => a.id === action)?.id;
@@ -489,12 +568,19 @@ export function mountGame(main, detail) {
     stopVoice();
     const feedback = stage.querySelector('.gm-feedback');
     if (feedback) feedback.textContent = cmd.op === 'describe' || cmd.ai ? '等待会话模型…' : '处理中…';
+    const info = stage.querySelector('.gm-dock-status');
+    if (info && feedback) info.textContent = feedback.textContent;
     const old = g.state.stats;
     try {
       const next = await api.post(url, { rev: g.rev, ...cmd });
       if (!stage.isConnected) return;
       if (next.proposal) {
-        proposal = { ...next.proposal, typed: cmd.op === 'plan' };
+        if (cmd.op === 'plan' && input.value !== cmd.text) {
+          proposal = null;
+          message = '推演期间草稿已改动，请重新推演或直接发送。';
+          return;
+        }
+        proposal = { ...next.proposal, typed: cmd.op === 'plan' ? cmd.text : '' };
         selected = null;
         businessName = proposal.name;
         message = '仅预览，尚未消耗时间与资源。';
@@ -511,13 +597,17 @@ export function mountGame(main, detail) {
             : cmd.op === 'mark'
               ? '地图已更新'
               : '';
+      if (cmd.op === 'load' && g.story) refresh?.();
       if (cmd.op === 'track') message = cmd.action ? '任务已追踪' : '已取消追踪';
       if (!['save', 'mark', 'track'].includes(cmd.op)) tab = '行动';
       if (cmd.op === 'act' && !stage.hidden && audioOn && resource(g.state.media.sound)) {
         new Audio(resource(g.state.media.sound)).play().catch(() => {});
       }
       selected = null;
-      if (cmd.op === 'load' || (cmd.op === 'act' && cmd.text)) draft = '';
+      if (cmd.op === 'act' && cmd.text && input.value === cmd.text) {
+        input.value = '';
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      }
     } catch (e) {
       message = e.message;
       if (e.status === 409) {
@@ -529,8 +619,15 @@ export function mountGame(main, detail) {
     } finally {
       confirm = null;
       busy = false;
+      if (pendingTab) {
+        tab = pendingTab;
+        pendingTab = '';
+        selected = proposal = null;
+        stage.toggleAttribute('data-panel-open', dialogue);
+      }
       stage.removeAttribute('aria-busy');
       render(old);
+      if (info && message) info.textContent = message;
       stage.scrollTop = 0;
     }
   }
@@ -538,15 +635,54 @@ export function mountGame(main, detail) {
     const b = event.target.closest('button');
     if (!b) return;
     const d = b.dataset;
+    if (b.closest('.gm-thread,.rp-choices') || (d.act && !b.closest('.gm-dock'))) return;
     if ('close' in d) return close();
-    if (busy || !g) return;
+    if ('dismiss' in d) return showThread();
+    if (d.thought) return fill(d.thought);
+    if (busy || !g) {
+      // 读档期间允许切换面板，待新进度返回后打开最后一次点选的页签。
+      if (d.tab && g) pendingTab = d.tab;
+      if (b.closest('.gm-dock')) event.stopPropagation();
+      return;
+    }
+    if (d.act === 'send' || d.act === 'connect') {
+      startConversation();
+      return;
+    }
+    if ('dialogue' in d || 'rules' in d) {
+      if (g.story) return;
+      dialogue = 'dialogue' in d;
+      showThread();
+      selected = confirm = proposal = null;
+      message = '';
+      render();
+      return;
+    }
     message = '';
     if (d.tab) {
       tab = d.tab;
+      stage.toggleAttribute('data-panel-open', dialogue);
+      stage.querySelector('.gm-body').scrollTop = 0;
       selected = confirm = proposal = null;
       stage.scrollTop = 0;
     }
-    if (d.plan) return send({ op: 'plan', text: draft, ai: d.plan === 'ai' });
+    if (d.plan) {
+      if (!input.value.trim() || input.value.length > 500) {
+        stage.querySelector('.gm-dock-status').textContent = '请先在对话框输入 1 到 500 字的行动，再点推演。';
+        input.focus();
+        return;
+      }
+      return send({ op: 'plan', text: input.value, ai: d.plan === 'ai' });
+    }
+    if (dialogue && d.choice) return choiceDraft(d.choice);
+    if (dialogue && (d.route || d.marker)) {
+      const key = d.route || d.marker;
+      const dest = g.world.map[key] || g.story?.places.find(p => p.id === key);
+      if (dest) fill(g.story
+        ? (d.marker ? '我留在' + dest.name + '，观察附近的动静。' : '我前往' + dest.name + '。')
+        : '我想去' + dest.name + '，先打听沿途情况。');
+      return;
+    }
     if (d.queue) return send({ op: 'queue', steps: [d.queue], name: businessName });
     if (d.route) return send({ op: 'route', action: d.route, preference: priority });
     if ('track' in d) return send({ op: 'track', action: d.track });
@@ -565,7 +701,7 @@ export function mountGame(main, detail) {
         op: 'act',
         steps: proposal.steps.map((a) => a.id),
         name: businessName,
-        text: proposal.typed ? draft : '',
+        text: proposal.typed || '',
       });
     if ('mark' in d)
       return send({
@@ -633,10 +769,35 @@ export function mountGame(main, detail) {
     }
     if (event.target.matches('[data-mark-ref]'))
       stage.querySelector('[data-mark-text]').value = g.state.marks[event.target.value] || '';
-    if (event.target.matches('[data-free]')) draft = event.target.value;
+    if (event.target === input && proposal?.typed && proposal.typed !== input.value) {
+      proposal = null;
+      message = '草稿已改动，请重新推演或直接发送。';
+      render();
+    }
     if (event.target.matches('[data-business]')) businessName = event.target.value;
   });
+  function startConversation() {
+    if (!detail.provider) return close();
+    showThread();
+    if (!dialogue) {
+      dialogue = true;
+      selected = confirm = proposal = null;
+      render();
+    }
+  }
+
   stage.addEventListener('keydown', (event) => {
+    if (event.target.closest('.gm-thread,.rp-choices')) return;
+    if (event.target === input) {
+      if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+        if (busy || !dialogue) {
+          event.preventDefault();
+          event.stopPropagation();
+          if (!busy) stage.querySelector('[data-plan="local"]').click();
+        } else if (input.value.trim()) startConversation();
+      }
+      return;
+    }
     event.stopPropagation();
     if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
     if (!busy && !event.target.closest('input,textarea,select')) {
@@ -654,33 +815,57 @@ export function mountGame(main, detail) {
         }
       }
     }
-    if (event.key === 'Enter' && !event.isComposing && event.target.matches('[data-free]')) {
-      event.preventDefault();
-      send({ op: 'plan', text: draft });
-    }
   });
   stage.addEventListener('cancel', (ev) => {
     ev.preventDefault();
-    close();
+    if (stage.hasAttribute('data-panel-open') && matchMedia('(max-width: 960px)').matches) showThread();
+    else close();
   });
   stage.addEventListener('game-bind', (ev) => {
     if (g) bind(ev.detail);
   });
   stage.addEventListener('game-preview', (ev) => open(ev.detail));
-  entry.onclick = () => open();
+  entry.onclick = () => {
+    if (g?.story) dialogue = true;
+    return open();
+  };
   let reading = false;
   try {
     reading = sessionStorage.getItem(key) === '1';
   } catch {}
-  if (!reading) open();
-  else
-    api
-      .get(url)
-      .then((result) => {
-        if (!g) {
+  let pending;
+  function load() {
+    if (g) return Promise.resolve(g);
+    if (!pending) {
+      // 一轮行动只需重取账本和可用菜单。开局冻结的内嵌素材不随回合变化。
+      const assets = view.game?.assets;
+      pending = api.get(assets ? url + '?resources=false' : url, null, { signal }).then(result => {
+        if (assets) result.assets = assets;
+        if (stage.isConnected) {
           g = result;
-          render();
+          if (g.story && view.dialogue === undefined) dialogue = true;
+          view.game = g;
         }
-      })
-      .catch(() => {});
+        return result;
+      }).finally(() => { pending = null; });
+    }
+    return pending;
+  }
+  if (!reading) open();
+  return load().then(game => {
+    if (!stage.isConnected) return null;
+    if (reading) render();
+    if (!game.story) return null;
+    let choices = game.actions.filter(a => a.group === '行动' && !a.disabled && !a.hidden);
+    if (game.story.open_world && !game.state.fight) {
+      // 本轮没给出建议时，优先保留能和附近人物、委托、遭遇互动的选择。
+      const nearby = game.actions.filter(a => /^(talk:|accept:)/.test(a.id) && !a.disabled && !a.hidden);
+      choices = [...nearby.slice(0, 2), ...choices, ...nearby.slice(2)];
+    }
+    // 战斗优先给出真实可用的技能，模型漏报建议时也有可直接填入的动作。
+    return {
+      ...game.story, assets: game.assets, fighting: !!game.state.fight,
+      available: choices.slice(0, 3).map(a => a.label),
+    };
+  }).catch(() => null);
 }

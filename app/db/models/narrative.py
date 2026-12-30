@@ -173,6 +173,12 @@ class NarrativeSession(Base, TimestampMixin):
     summary_history_json: Mapped[str | None] = mapped_column(
         LongText, nullable=True, comment="总结的历史版本 JSON 数组（恢复上一次用）"
     )
+    npc_settings_json: Mapped[str | None] = mapped_column(
+        LongText, nullable=True, comment="人物独立视角与离场活动设置"
+    )
+    story_memory_mode: Mapped[str | None] = mapped_column(
+        String(12), nullable=True, comment="剧情记忆模式，旧会话默认关闭"
+    )
     # ★ 记忆锚点：用户手写的"永远要记住"的硬设定（最多 5 条 / 2000 字）。
     #   它跟世界书一样是作者意志，所以**整条固定注入**，既不参与召回、也不会被总结折叠。
     memory_anchors_json: Mapped[str | None] = mapped_column(

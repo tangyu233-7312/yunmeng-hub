@@ -290,6 +290,15 @@ def _sanitize_extensions(extensions: Any) -> Any:
         from app.narrative.game.rules import parse
 
         parse(hne["game"])
+    if isinstance(hne, dict) and "npc_life" in hne:
+        from app.narrative.npc import Settings
+
+        try:
+            Settings.model_validate(hne["npc_life"])
+        except ValueError:
+            raise BadRequestError(
+                "人物配置无效，请检查姓名、双向关系、倾向值和活动模式"
+            ) from None
     if not isinstance(hne, dict) or "vn" not in hne:
         return extensions
     from app.narrative import vn as vn_mod

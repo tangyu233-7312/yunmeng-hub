@@ -1,6 +1,6 @@
 """可组合的旅行、物品、委托、交战与经营规则。未声明的子系统不产生操作。"""
 
-from .rules import Action, Effect
+from .rules import Action, Check, Effect
 
 
 def validate(r):
@@ -109,6 +109,8 @@ def positions(r, s):
     for k, p in r.people.items():
         if k in party:
             places[k] = s["location"]
+        elif s.get("npc_positions", {}).get(k) in r.places:
+            places[k] = s["npc_positions"][k]
         elif p.schedule:
             current = min(p.schedule, key=lambda h: (hour - int(h)) % 24)
             places[k] = p.schedule[current]
@@ -150,6 +152,7 @@ def facts(r, s):
         "owns": {k: k in owned for k in r.properties},
         "visited": {k: k in visited for k in r.places},
         "party": {k: k in party for k in r.people},
+        "talked": {k: k in s.get("talked", []) for k in r.people} if r.open_world else {},
         "event": {k: s["events"].get(k, {}).get("stage", "idle") for k in r.events},
         "business": {k: s["business"].get(k, {}).get("level", 0) for k in r.ventures},
     }.items():
@@ -195,6 +198,15 @@ def market_price(r, s, key):
     )
 
 
+def person_goal(person, state):
+    row = state.get("npc_clock", {}).get("people", {}).get(person.name, {})
+    if row.get("paused"):
+        return "已放弃原计划，尚未决定下一步"
+    if row.get("active"):
+        return row["active"]["goal"] + ("（已达成）" if "done" in row else "")
+    return person.goal
+
+
 def location_name(r, k):
     return r.places[k].name if k in r.places else k
 
@@ -222,14 +234,16 @@ def catalogue(r, s, values, target=None):
 
     place = r.places.get(s["location"])
     if s["fight"]:
+        # 互动卡的普通攻击与格挡也使用服务端检定。保留原离线卡的固定伤害设定。
+        attack = Check(stat=r.attack, dc=11) if r.dialogue_entry and r.attack else None
         yield (
             "fight:attack",
-            Action(label="攻击", combat=True, damage=2, minutes=1),
+            Action(label="攻击", combat=True, damage=2, minutes=1, check=attack),
             "行动",
         )
         yield (
             "fight:block",
-            Action(label="格挡", combat=True, guard=5, damage=1, minutes=1),
+            Action(label="格挡", combat=True, guard=5, damage=1, minutes=1, check=attack),
             "行动",
         )
         yield (
@@ -367,7 +381,7 @@ def catalogue(r, s, values, target=None):
             Action(
                 label="交谈 · " + p.name,
                 minutes=10,
-                success=Effect(text=p.dialogue or p.goal),
+                success=Effect(text=p.dialogue or person_goal(p,s)),
             ),
             "人物",
         )
@@ -484,6 +498,8 @@ def run(r, s, key, name):
     elif kind == "leave":
         s["party"].remove(target)
     elif kind == "talk":
+        if r.open_world:
+            remember(s.setdefault("talked", []), target)
         notes = s["notes"].setdefault(target, [])
         notes.append(
             f"第 {s['time'] // 1440 + 1} 日，在{location_name(r, s['location'])}交谈"
@@ -627,14 +643,22 @@ def presentation(r, s, values=None):
             **item.model_dump(exclude={"use"}),
             "remaining": s["durability"].get(k, item.durability),
         }
+    # 玩家已听说的异地人物和委托可查看，交谈或接受仍按实际位置判定。
+    discovered = {(e["kind"], e["name"]) for e in s.get("discoveries", [])}
     people = {}
     for k, p in r.people.items():
-        if v["npc." + k] == s["location"] or k in s["notes"] or k in s["party"]:
+        if (
+            v["npc." + k] == s["location"]
+            or k in s["notes"]
+            or k in s["party"]
+            or k in s.get("npc_positions", {})
+            or ("npc", p.name) in discovered
+        ):
             portrait = p.expressions.get(s["vars"].get("mood." + k), p.portrait)
             people[k] = {
                 "name": p.name,
                 "role": p.role,
-                "goal": p.goal,
+                "goal": person_goal(p,s),
                 "portrait": portrait,
                 "home": location_name(r, p.home) if p.home else "",
                 "where": location_name(r, v["npc." + k]),
@@ -644,9 +668,10 @@ def presentation(r, s, values=None):
     from .planner import objectives
 
     quests = {
-        k: {"name": q.name, "kind": q.kind, "description": q.description}
+        k: {"name": q.name, "kind": q.kind, "description": q.description,
+            **({"at":location_name(r,q.when["location"])} if ("quest",q.name) in discovered else {})}
         for k, q in r.quests.items()
-        if k in s["quests"] or (not q.hidden and matches(v, q.when))
+        if k in s["quests"] or ("quest",q.name) in discovered or (not q.hidden and matches(v, q.when))
     }
     fight = s["fight"]
     for k, q in quests.items():

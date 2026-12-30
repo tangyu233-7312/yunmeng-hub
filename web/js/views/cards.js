@@ -1,5 +1,6 @@
 import { icon, tone, portrait } from 'hne/folio';
 import { searchOptions } from 'hne/workspace';
+import { mountNetwork } from 'hne/npc-network';
 /* ============================================================
    角色卡视图（我的卡库 / 公共卡库）
 
@@ -12,6 +13,7 @@ import { api, session as authSession } from 'hne/api';
 import {
   $,
   $$,
+  downloadJson,
   bindFileDrop,
   buttonLoading,
   checkboxField,
@@ -785,7 +787,13 @@ async function openCardForm(root, existing) {
       </div>
 
       <div class="form-section">
+        <h3>人物社会</h3>
+        <div id="card-network"></div>
+      </div>
+      <div class="form-section">
         <h3>游戏模式</h3>
+        <label class="shelf-kind"><input type="checkbox" id="card-open-world" ${hneExt.game?.open_world ? 'checked' : ''}> 开放世界</label>
+        <div class="hint mb8">允许模型为当前旅程设计新地点、物品、人物、委托和敌人。规则可留空，从一个地点开始。探索新区域可能额外调用一次模型。仅对新建会话生效。</div>
         ${textareaField('开局规则（JSON，留空关闭）', 'game_rules', hneExt.game ? JSON.stringify(hneExt.game, null, 2) : '', {
           rows: 6, hint: '新会话采用这里的规则。旧局保留开局版本。可直接导入带游戏规则的角色卡。',
         })}
@@ -865,7 +873,24 @@ async function openCardForm(root, existing) {
   searchOptions(m, 'books', books);
   const readVnSprites = bindVnSprites(m.root);
   const ruleBox=$('[name="game_rules"]',m.root);
+  const dynamic = $('#card-open-world', m.root);
+  const knownPeople = Object.values(hneExt.game?.people || {}).map(p => p.name);
+  const readNetwork = mountNetwork($('#card-network', m.root), hneExt.npc_life || {}, knownPeople, true);
   const trial=$('.draft-game',m.root);
+  function gameDraft() {
+    const value = ruleBox.value.trim() ? JSON.parse(ruleBox.value) : {};
+    if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('请填写一个规则对象');
+    if (dynamic.checked) value.open_world = true;
+    else delete value.open_world;
+    return value;
+  }
+  dynamic.onchange = () => { trialRevision++; trialSteps=[]; trial.hidden=true; };
+  ruleBox.addEventListener('change', () => {
+    try {
+      const value = JSON.parse(ruleBox.value);
+      if (typeof value?.open_world === 'boolean') dynamic.checked = value.open_world;
+    } catch { /* 保存和试算时显示格式错误。 */ }
+  });
   let trialSteps=[], trialRevision=0;
   ruleBox.addEventListener('input',()=>{trialRevision++;trialSteps=[];trial.hidden=true;});
   async function runTrial(steps) {
@@ -873,8 +898,8 @@ async function openCardForm(root, existing) {
     trial.hidden=false;
     trial.textContent='正在检查规则…';
     try {
-      if(!ruleBox.value.trim()) throw new Error('先填写游戏规则，或使用最小示例。');
-      const result=await api.post('/narrative/game/check',{game:JSON.parse(ruleBox.value),steps});
+      if(!ruleBox.value.trim() && !dynamic.checked) throw new Error('先填写游戏规则、勾选开放世界或使用最小示例。');
+      const result=await api.post('/narrative/game/check',{game:gameDraft(),steps});
       if(revision!==trialRevision||!trial.isConnected) return;
       trialSteps=steps;
       const check=result.check;
@@ -939,13 +964,11 @@ async function openCardForm(root, existing) {
       //   沿用卡里已有的其它 extensions 键（background / speaking_style 等），
       //   不能因为改一次状态栏就把它们抹掉。
       const ext = JSON.parse(JSON.stringify(existing?.extensions || {}));
-      if (v.game_rules.trim()) {
+      if (v.game_rules.trim() || dynamic.checked) {
         try {
           ext.hne ??= {};
-          ext.hne.game = JSON.parse(v.game_rules);
-          if (!ext.hne.game || typeof ext.hne.game !== 'object' || Array.isArray(ext.hne.game)) {
-            throw new Error('请填写一个对象');
-          }
+          ext.hne.game = gameDraft();
+          if (!Object.keys(ext.hne.game).length) delete ext.hne.game;
         } catch (err) {
           toastErr('游戏规则格式不正确，' + err.message);
           return;
@@ -953,6 +976,21 @@ async function openCardForm(root, existing) {
       } else if (ext.hne) {
         delete ext.hne.game;
         if (!Object.keys(ext.hne).length) delete ext.hne;
+      }
+      try {
+        const network = readNetwork();
+        if (network.autonomy || network.clock || network.profiles.length || network.links.length || hneExt.npc_life) {
+          ext.hne ??= {};
+          const cfg = { ...hneExt.npc_life, ...network };
+          if (cfg.autonomy || cfg.clock) {
+            if (cfg.autonomy) cfg.isolate = true;
+            if (!cfg.life || cfg.life === 'off') cfg.life = 'rules';
+          }
+          ext.hne.npc_life = cfg;
+        }
+      } catch (err) {
+        toastErr(err.message);
+        return;
       }
       // ★ VN 立绘：写进 extensions.hne.vn（与 state_schema 同一个命名空间）。
       //   没启用且没配任何东西时**删掉这个键**，不要留一个空壳在卡里。
@@ -1322,17 +1360,4 @@ function openJsonImport(root, initial = '') {
       restore();
     }
   });
-}
-
-/* ---------------- 下载 JSON 文件 ---------------- */
-function downloadJson(obj, filename) {
-  const blob = new Blob([JSON.stringify(obj, null, 2)], { type: 'application/json' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  URL.revokeObjectURL(url);
 }

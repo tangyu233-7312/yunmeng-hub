@@ -68,10 +68,20 @@ export function toast(message, kind = 'info', ms = 4200) {
   if (!box) return;
   const node = h(`<div class="toast ${kind}">${esc(message)}</div>`);
   box.appendChild(node);
+  if (document.querySelector('.game-stage[open]') && box.showPopover && !box.matches(':popover-open')) {
+    box.popover = 'manual';
+    box.showPopover();
+  }
   setTimeout(() => {
     node.style.transition = 'opacity .2s';
     node.style.opacity = '0';
-    setTimeout(() => node.remove(), 220);
+    setTimeout(() => {
+      node.remove();
+      if (!box.childElementCount && box.popover === 'manual') {
+        box.hidePopover();
+        box.removeAttribute('popover');
+      }
+    }, 220);
   }, ms);
 }
 
@@ -85,8 +95,11 @@ export const toastWarn = (m) => toast(m, 'warn', 5600);
  * @returns {{root:HTMLElement, body:HTMLElement, foot:HTMLElement, close:Function}}
  */
 export function modal({ title, bodyHTML = '', footHTML = '', width = '' } = {}) {
+  // 游戏使用原生模态窗口，浮在其上的操作也需进入浏览器顶层。
+  const inGame = !!document.querySelector('.game-stage[open]');
+  const tag = inGame ? 'dialog' : 'div';
   const mask = h(`
-    <div class="modal-mask">
+    <${tag} class="modal-mask">
       <div class="modal ${width}" role="dialog" aria-modal="true" aria-label="${esc(title)}" tabindex="-1">
         <div class="modal-head">
           <h2>${esc(title)}</h2>
@@ -95,9 +108,13 @@ export function modal({ title, bodyHTML = '', footHTML = '', width = '' } = {}) 
         <div class="modal-body">${bodyHTML}</div>
         <div class="modal-foot">${footHTML}</div>
       </div>
-    </div>`);
+    </${tag}>`);
 
   document.getElementById('modal-root').appendChild(mask);
+  if (inGame) {
+    mask.showModal();
+    mask.addEventListener('cancel', e => { e.preventDefault(); close(); });
+  }
 
   const body = $('.modal-body', mask);
   const foot = $('.modal-foot', mask);
@@ -108,6 +125,7 @@ export function modal({ title, bodyHTML = '', footHTML = '', width = '' } = {}) 
   function close() {
     if (!mask.isConnected) return;
     const active = top();
+    if (inGame) mask.close();
     mask.remove();
     lifetime.abort();
     document.removeEventListener('keydown', onKey);
@@ -407,6 +425,10 @@ export function sanitizeHtml(html, opts = {}) {
       if (tag === 'button') el.type = 'button';
       for (const attr of Array.from(child.attributes)) {
         const name = attr.name.toLowerCase();
+        if (tag === 'button' && name === 'data-draft' && attr.value.trim().length <= 500) {
+          el.setAttribute('data-draft', attr.value.trim());
+          continue;
+        }
         if (((tag === 'button' && name === 'data-game') || (tag === 'span' && name === 'data-game-bind'))
           && /^[\p{L}\p{N}_.:-]{1,160}$/u.test(attr.value)) {
           el.setAttribute(name, attr.value);
@@ -887,7 +909,19 @@ export function mountRich(host, html, opts = {}) {
       if (frame.closest('#messages,.gm-html')) {
         stage()?.dispatchEvent(new CustomEvent('game-bind', { detail: frame }));
         frame.contentDocument.addEventListener('click', (event) => {
-          const action = event.target.closest('button[data-game]')?.dataset.game;
+          const button = event.target.closest('button');
+          if (!button || !frame.isConnected) return;
+          const chat = frame.closest('#chat-main');
+          // 只交给宿主填纯文本，卡片永远不能提交消息。
+          if (button.dataset.draft && frame.closest('#messages')) {
+            chat?.dispatchEvent(new CustomEvent('hne-draft', { detail: button.dataset.draft }));
+            return;
+          }
+          const action = button.dataset.game;
+          if (!stage() && action?.startsWith('panel:')) {
+            chat?.querySelector('.rp-choices')?.dispatchEvent(new CustomEvent('rp-open', { detail: action.slice(6) }));
+            return;
+          }
           // 游戏模块可能晚于 iframe 就绪。每次从现有会话取舞台，避免保留已卸载的实例。
           if (action && frame.isConnected) stage()?.dispatchEvent(new CustomEvent('game-preview', { detail: action }));
         });
@@ -1246,4 +1280,16 @@ export function emptyState(icon, title, desc = '') {
       <div><strong>${esc(title)}</strong></div>
       ${desc ? `<div class="small mt8">${esc(desc)}</div>` : ''}
     </div>`;
+}
+
+export function downloadJson(data, filename) {
+  const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename.endsWith('.json') ? filename : `${filename}.json`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
 }

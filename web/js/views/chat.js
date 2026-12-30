@@ -442,6 +442,11 @@ function bindStatic(root, signal) {
     { signal },
   );
 
+  // HTML 卡片与本地规则游戏共用同一个原生草稿入口，不代理发送。
+  $('#chat-main', root).addEventListener('hne-draft', (ev) => {
+    suggest(root, ev.detail);
+  }, { signal });
+
   // ---------------- 消息区的委托监听器 ----------------
   $('#chat-main', root).addEventListener(
     'click',
@@ -533,6 +538,29 @@ function bindStatic(root, signal) {
       if (act === 'continue-reply') return continuePendingReply(root, signal);
       if (act === 'toggle-reason') return toggleReasoning(btn);
       if (act === 'branch-delete') return deleteBranchLine(root, signal);
+      if (act === 'remember-story') {
+        const msg = msgOf(btn);
+        const id = state.sessionId;
+        if (!msg || !await confirmDialog({
+          title: '补记这一轮的往事',
+          message: '将这条回复和前一条玩家发言交给当前会话模型整理一次，可能收费。结果写入当前进度。后来的变化仍需核对，已记录的回合会跳过。',
+          confirmText: '整理这一轮',
+        })) return;
+        if (id !== state.sessionId) return;
+        btn.disabled = true;
+        try {
+          const result = await api.post(`/narrative/sessions/${id}/story-memory/from-message/${msg.id}`);
+          if (result.saved) {
+            toastOk(`已补记 ${result.saved} 条，打开「记忆」查看原话`);
+            if (state.sessionId === id) await silentReload(root);
+          } else toastWarn(result.notes[0] || '这一轮没有新的重要往事');
+        } catch (err) {
+          toastErr(err.toDisplay?.() || err.message);
+        } finally {
+          btn.disabled = false;
+        }
+        return;
+      }
       if (act === 'regen') return regenerateMessage(root, signal, msgOf(btn));
       if (act === 'edit-state') return openStateEditor(root);
       if (act === 'toggle-state') {
@@ -593,6 +621,8 @@ function bindStatic(root, signal) {
     (e) => {
       if (e.target.id !== 'composer-input') return;
       sizeComposer(e.target);
+      const undo = $('.rp-undo', root);
+      if (undo) undo.hidden = selectedDrafts.get(e.target)?.after !== e.target.value;
       drafts.write(e.target.dataset.draftKey, e.target.value);
       const btn = $('#btn-send', root);
       if (btn) btn.disabled = state.streaming || (btn.dataset.act === 'send' && !e.target.value.trim());
@@ -878,14 +908,14 @@ async function refreshSessions(root, signal = activeSignal, append = false) {
           <span class="si-title" title="${esc(s.title)}">${esc(s.title)}</span>
         </div>
         <div class="si-preview">${
-          s.game_enabled ? '游戏存档 · '+esc(s.character_card?.name || s.title) : s.last_message_preview
+          s.game_enabled && !s.round_count ? '游戏存档 · '+esc(s.character_card?.name || s.title) : s.last_message_preview
             ? `${s.last_message_role === 'user' ? '我：' : ''}${esc(s.last_message_preview)}`
             : '<span class="faint">（还没有消息）</span>'
         }</div>
         <div class="si-meta">
           <!-- ★ 显示**轮次**而不是消息条数（用户 2026-10-13 要求：一问一答算一轮）。
                条数对用户没有意义，"聊了几轮"才是他心里的进度。 -->
-          <span>${s.game_enabled ? '本地可玩' : (s.round_count ?? 0)+' 轮'}</span>
+          <span>${s.game_enabled && !s.model_name ? '本地可玩' : (s.round_count ?? 0)+' 轮'}</span>
           ${
             // ★ 只显示**有几条世界线**，不显示「主线 / 平行线」（用户 2026-10-13 的要求：
             //   "别让用户还要注意是主线还是平行"）。切换与删除都在会话上方的切换器里。
@@ -1150,6 +1180,9 @@ function messageActions(m, opts = {}) {
     //   ★ 为什么必须排除开场白：分叉要"用你说过的那句话"当锚点另写一条走向，
     //     而开场白前面根本没有用户消息 —— 后端会（正确地）拒绝。
     //     实测确认过：不给这个判断的话，开场白上也会挂一个点了必报错的按钮。
+    if (!state.detail?.pure_chat && opts.forkable) {
+      buttons.push(`<button class="btn link small" data-act="remember-story" title="调用一次会话模型，补记本轮剧情">${icon('memories',14)}补记</button>`);
+    }
     if (state.detail?.branch?.can_branch && opts.forkable) {
       buttons.push(
         `<button class="btn link small" data-act="fork-msg" ` +
@@ -1298,6 +1331,30 @@ function exportDialog(signal) {
   });
 }
 
+function gameResultHTML(result) {
+  if (!result) return '';
+  if (result.blocked) {
+    return `<div class="story-result blocked"><b>未执行</b><span>${esc(result.blocked)}</span></div>`;
+  }
+  const roll = result.roll;
+  const steps = Array.isArray(result.steps) ? result.steps : [];
+  const changes = Array.isArray(result.changes) ? result.changes : [];
+  const discovered = Array.isArray(result.discoveries) ? result.discoveries : [];
+  const found = discovered.length ? `<div class="story-found"><b>新发现</b>${discovered.map(x =>
+    `<span>${esc(x.type)} · ${esc(x.name)}</span>`).join('')}</div>` : '';
+  if (!steps.length && !found && !result.notice) return '';
+  const title = steps.length > 1 && steps.every(step => step === steps[0])
+    ? `${steps[0]} × ${steps.length}` : steps.join(' → ');
+  const die = roll ? `<span class="story-die">D20　${esc(roll.face)} ${roll.bonus >= 0 ? '+' : ''}${esc(roll.bonus)}
+    = ${esc(roll.total)} / 难度 ${esc(roll.dc)}　${esc(roll.rank)}</span>` : '';
+  return `<aside class="story-result" aria-label="本轮结算">
+    ${title ? `<b>${esc(title)}</b>` : ''}${die}
+    ${changes.map(t => `<span>${esc(t)}</span>`).join('')}
+    ${roll && result.outcome ? `<small>${esc(result.outcome)}</small>` : ''}
+    ${found}${result.notice ? `<small>${esc(result.notice)}</small>` : ''}
+  </aside>`;
+}
+
 function renderMessages(detail) {
   if (!detail.messages.length) {
     return `<div class="empty" style="padding:40px">
@@ -1331,6 +1388,7 @@ function renderMessages(detail) {
         ${reasoningHTML(m)}
         <div class="msg-reason hidden"></div>
         <div class="msg-body">${esc(displayText(m))}</div>
+        ${gameResultHTML(m.game_result)}
         ${translationChipHTML(m)}
         ${rollsHTML(m.rolls)}
         ${imagesHTML(m.images)}
@@ -2532,9 +2590,38 @@ function sizeComposer(el) {
   el.style.height = Math.min(el.scrollHeight + 2, Math.max(80, window.innerHeight * 0.23)) + 'px';
 }
 
+const selectedDrafts = new WeakMap();
+
+function suggest(root, value) {
+  const input = $('#composer-input', root);
+  if (!input || !state.detail || input.dataset.draftKey !== drafts.key(state.detail)) return;
+  if (state.streaming || state.detail.generating) return toastWarn('等这一轮回复完成后再选行动');
+  if (typeof value !== 'string' || !value.trim()) return;
+  const prior = selectedDrafts.get(input);
+  // 只替换刚选中且未经编辑的建议。已有手写内容留在原处。
+  const base = prior?.after === input.value ? prior.before : input.value;
+  const text = value.trim().slice(0, 500);
+  input.value = base + (base && !base.endsWith('\n') ? '\n' : '') + text;
+  selectedDrafts.set(input, { before: base, after: input.value });
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+  input.focus();
+  input.setSelectionRange(input.value.length, input.value.length);
+}
+
+function undoSuggestion(input) {
+  const prior = selectedDrafts.get(input);
+  if (!prior || prior.after !== input.value) return;
+  selectedDrafts.delete(input);
+  input.value = prior.before;
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+  input.focus();
+}
+
 function renderChatPanel(root, detail, previous = null) {
   const main = $('#chat-main', root);
   const pureChat = Boolean(detail.pure_chat);
+  const roleplay = !pureChat &&
+    detail.state_schema?.fields?.some(f => f.name === '行动建议' && f.type === 'list');
   const p = detail.provider;
   // ★ 纯聊天 = 适配层验收台：把"这一轮到底怎么被调用的"摊在头上
   //   （协议 / 模型 / 流式开关 / 备用模型），换配置之后一眼能看出差别。
@@ -2562,8 +2649,9 @@ function renderChatPanel(root, detail, previous = null) {
       <div class="chat-head-main">
         <div class="chat-title" id="chat-title">${esc(detail.title)}</div>
         <div class="small muted" id="chat-sub">
-          ${pureChat ? '<span class="badge info">纯聊天</span> 无角色' : esc(detail.character_card?.name || '（角色卡已删除）')}
-          · ${providerLine}
+          ${pureChat ? '<span class="badge info">纯聊天</span> 无角色 · ' :
+            roleplay && detail.title === detail.character_card?.name ? '' : esc(detail.character_card?.name || '（角色卡已删除）') + ' · '}
+          ${providerLine}
           · ${detail.round_count ?? 0} 轮
         </div>
         <!-- ★ Token 统计：把「上一轮花了多少」摊开给用户看。
@@ -2577,7 +2665,7 @@ function renderChatPanel(root, detail, previous = null) {
         <button class="btn sec sm focus-toggle" data-act="focus" title="专注阅读，按 Esc 退出" aria-label="专注阅读" aria-pressed="${document.body.classList.contains('reading-only')}">${icon('focus')}${icon('exitFocus')}</button>
         <button class="btn sec sm" data-act="reading" title="字体与配色" aria-label="字体与配色">Aa</button>
         <button class="btn sec sm" data-act="find" title="查找会话原文" aria-label="查找会话原文">${icon('search',18)}</button>
-        <button class="btn sec sm" data-act="memories" title="看看模型记住了什么（向量长期记忆）">${icon('memories',17)}<span>记忆</span></button>
+        <button class="btn sec sm" data-act="memories" title="剧情记忆、总结和向量召回">${icon('memories',17)}<span>记忆</span></button>
         <button class="btn sec sm${detail.translate?.settings?.enabled ? ' on' : ''}" data-act="translate" id="btn-translate" title="跨语言对话：原文 / 译文可切换（默认关闭，开会多花钱）">${icon('translate',17)}<span>翻译</span>${detail.translate?.settings?.enabled ? '开' : ''}</button>
         <button class="btn sec sm" data-act="export-story" aria-label="导出" title="导出故事">${icon("export",17)}<span>导出</span></button>
         <button class="btn sec sm" data-act="prompt" title="看看这一轮到底给模型发了什么">${icon('prompt',17)}<span>提示词</span></button>
@@ -2602,6 +2690,7 @@ function renderChatPanel(root, detail, previous = null) {
     ${pureChat ? '' : summaryBannerHTML(detail)}
 
     ${pureChat ? '' : vnStageHTML(detail)}
+    ${roleplay ? `<section class="rp-hero" data-session="${detail.id}" hidden></section>` : ''}
 
     <!-- ★ 第十六轮：状态条挪到**消息区末尾**（= 最新那条回复的下方），
          并且默认只占一行 — 用户反馈"顶部那个框太大，把对话挤小了"。
@@ -2617,6 +2706,7 @@ function renderChatPanel(root, detail, previous = null) {
     ${generatingHTML(detail)}
     <button class="btn sec sm scroll-bottom hidden" data-act="scroll-bottom">↓ 回到最新</button>
 
+    ${roleplay ? '<section class="rp-choices" aria-label="行动建议"></section>' : ''}
     <div class="composer">
       <textarea id="composer-input" rows="2"
         aria-label="输入消息" placeholder="${pureChat ? '输入消息…' : '写下你的回应…'}"></textarea>
@@ -2664,13 +2754,17 @@ function renderChatPanel(root, detail, previous = null) {
     slot.prepend(content);
   }
   main.replaceChildren(frame.content);
+  let gameArt;
   if (detail.game_enabled) {
     const entry = $('#game-enter', main);
     entry.disabled = true;
-    import('hne/game').then(({ mountGame }) => {
+    gameArt = import('hne/game').then(({ mountGame }) => {
       if (!entry.isConnected) return;
       entry.disabled = false;
-      mountGame(main, detail);
+      return mountGame(main, detail, {
+        resume: !!oldBox, signal: activeSignal,
+        refresh: () => { if (entry.isConnected) void silentReload(root); },
+      });
     }).catch(() => {
       if (!entry.isConnected) return;
       entry.textContent = '游戏加载失败，点击重试';
@@ -2687,8 +2781,23 @@ function renderChatPanel(root, detail, previous = null) {
     composer.setSelectionRange(...selection);
   }
   $('#btn-send', root).disabled = state.streaming || (Boolean(p) && !composer.value.trim());
+  if (roleplay) {
+    const host = $('.rp-choices', main);
+    composer.placeholder = '选一项再改写，或直接写下你的对白和行动…';
+    import('hne/roleplay').then(({ mountRoleplay }) => {
+      if (!host.isConnected) return;
+      return mountRoleplay(main, detail, {
+        gameArt,
+        choose: value => suggest(root, value),
+        undo: () => undoSuggestion(composer),
+        signal: activeSignal,
+      });
+    }).catch(() => {
+      if (host.isConnected) host.textContent = '建议面板加载失败，仍可在下方自由输入。';
+    });
+  }
   const box = $('#messages', root);
-  if (box) box.scrollTop = box.scrollHeight;
+  if (box) box.scrollTop = roleplay && detail.messages.length === 1 ? 0 : box.scrollHeight;
   // 侧边栏的"显示选项"跟着这次渲染同步（没有 VN 舞台时整块藏起来）
   refreshSideVn(root, detail);
   // ★ 状态栏开关也要在每次打开/刷新会话时回填成**这个会话的生效值**，
@@ -3353,6 +3462,8 @@ async function regenerateMessage(root, signal, msg, bubbleOverride, edit = null)
   bubble.querySelectorAll('.msg-error, .msg-warn').forEach((el) => el.remove());
 
   state.streaming = true;
+  const actions = $('.rp-choices', root);
+  if (actions) actions.hidden = true;
   const sendBtn = $('#btn-send', root);
   const stopBtn = $('#btn-stop', root);
   if (sendBtn) sendBtn.disabled = true;
@@ -3412,6 +3523,7 @@ async function regenerateMessage(root, signal, msg, bubbleOverride, edit = null)
     if (sendBtn) sendBtn.disabled = false;
     stopBtn?.classList.add('hidden');
     await silentReload(root);
+    if (actions?.isConnected) actions.hidden = false;
   }
 }
 
@@ -3433,6 +3545,9 @@ async function sendMessage(root, signal) {
 
   const key = input.dataset.draftKey;
   const requestId = drafts.begin(key, text);
+  selectedDrafts.delete(input);
+  const actions = $('.rp-choices', root);
+  if (actions) actions.hidden = true;
   input.value = '';
   sizeComposer(input);
   const sendBtn = $('#btn-send', root);
@@ -3512,6 +3627,7 @@ async function sendMessage(root, signal) {
     stopBtn.classList.add('hidden');
     // 拉一次最新详情：消息 id、token 统计、裁剪情况都以服务端为准
     await silentReload(root);
+    if (actions?.isConnected) actions.hidden = false;
   }
 }
 
@@ -4280,6 +4396,7 @@ async function openMemoryDialog(root, signal) {
     title: '记忆管理面板',
     width: 'wide',
     bodyHTML: `
+      ${detail.pure_chat ? '' : '<section id="story-memory" class="form-section sf-memory"></section>'}
       <div id="mem-summary"><div class="empty" style="padding:16px">加载记忆总结设置…</div></div>
       <div class="form-section mt14">
         <h3>长期记忆（向量召回）</h3>
@@ -4287,7 +4404,7 @@ async function openMemoryDialog(root, signal) {
           每聊完一轮，对话内容都会被存进向量库；之后你说到相关的事情时，
           系统会按<strong>语义</strong>把相关的几条回忆找出来，附在系统提示词里 ——
           所以哪怕字面上完全不同（"我的宠物叫什么" vs "我养了只橘猫"），也能想起来。
-          记忆默认<strong>只在当前会话内</strong>检索，不会把别的故事的剧情串进来。
+          记忆默认<strong>只在当前会话内</strong>检索。启用人物独立视角后，对话暂停写入和调用共用的向量记忆。
         </div>
         <div class="row" style="align-items:flex-end">
           <div style="flex:2">
@@ -4319,6 +4436,18 @@ async function openMemoryDialog(root, signal) {
       <span class="spacer"></span>
       <button class="btn sec" data-close>关闭</button>`,
   });
+
+  let reloadFacts = () => {};
+  if (!detail.pure_chat) {
+    const target = $('#story-memory', m.root);
+    import('hne/story-memory').then(({ attachStoryMemory }) => {
+      if (target.isConnected) reloadFacts = attachStoryMemory(target, detail.id, m.signal, text => {
+        if (detail.id !== state.sessionId) return;
+        m.close();
+        suggest(root, text);
+      });
+    }).catch(() => { target.textContent = '剧情记忆加载失败，请重试'; });
+  }
 
   // ---------------- 记忆总结（「记忆管理面板」的核心一块）----------------
   //
@@ -4642,7 +4771,7 @@ async function openMemoryDialog(root, signal) {
     const ok = await confirmDialog({
       title: '清空本会话的长期记忆',
       message:
-        `只会让模型忘掉**这个会话**里的回忆，其它会话一条都不动。` +
+        `将清空这个会话的剧情与人物记忆（含所有修订）和向量记忆。总结和锚点会保留。` +
         `\n\n对话记录不会被删除。此操作不可恢复。`,
       confirmText: '清空本会话',
       danger: true,
@@ -4650,6 +4779,7 @@ async function openMemoryDialog(root, signal) {
     if (!ok) return;
     try {
       await api.del(`/narrative/sessions/${detail.id}/memories`);
+      reloadFacts();
       toastOk('已清空本会话的长期记忆（对话记录不受影响）');
       await load();
     } catch (err) {
@@ -4662,7 +4792,7 @@ async function openMemoryDialog(root, signal) {
     const ok = await confirmDialog({
       title: '清空全部会话的长期记忆',
       message:
-        '<strong>所有会话</strong>的回忆都会被清掉（一开多张卡时请慎用）。' +
+        '<strong>所有会话</strong>的剧情与人物记忆（含所有修订）和向量记忆都会清空。总结和锚点会保留。' +
         '\n\n对话记录不会被删除。此操作不可恢复。',
       confirmText: '全部清空',
       danger: true,
@@ -4670,6 +4800,7 @@ async function openMemoryDialog(root, signal) {
     if (!ok) return;
     try {
       await api.del('/narrative/memories');
+      reloadFacts();
       toastOk('已清空全部长期记忆（对话记录不受影响）');
       await load();
     } catch (err) {

@@ -28,7 +28,7 @@ def _parse_frozen(raw):
     return Rules.model_validate_json(raw)
 
 
-def frozen_rules(session):
+def base_rules(session):
     """只复用开局定义，绝不缓存会话状态。内嵌大素材只在当前请求中解析一次。"""
     raw = session.game_rules_json
     if len(raw) <= 256_000:
@@ -37,6 +37,20 @@ def frozen_rules(session):
     if cached is None or cached[0] != raw:
         cached = session._loaded_game = (raw, Rules.model_validate_json(raw))
     return cached[1]
+
+
+def gameplay(session):
+    """同一请求中的提示和条件共用视图。数据库只保存紧凑的进度。"""
+    scene = getattr(session, "_gameplay", None)
+    if scene is not None:
+        return scene
+    base=base_rules(session)
+    raw=session.game_json
+    cached=getattr(session, "_world_view", None)
+    if cached is None or cached[0] is not base or cached[1] != raw:
+        from .archive import load
+        cached=session._world_view=(base,raw,load(session)[:2])
+    return cached[2]
 
 
 def initial(r: Rules):
@@ -66,6 +80,7 @@ def initialize(session, hne):
     session.game_rules_json = dump(raw)
     session.game_json = dump(initial(rules))
     session.game_rev = token()
+    return rules
 
 
 def facts(s, r):
@@ -79,6 +94,23 @@ def facts(s, r):
     for group in ("stats", "vars", "used"):
         result.update({group + "." + k: v for k, v in s[group].items()})
     result.update(world.facts(r, s))
+    result.update(r._social_values)
+    for key, marker in r.landmarks.items():
+        local = s.get("landmarks", {}).get(key, [-1, marker.initial])
+        past = r._site_values.get(key)
+        result["landmark." + key] = (past if past and past[0] > local[0] else local)[1]
+    plans = s.get("npc_clock", {}).get("people")
+    if plans:
+        for key, person in r.people.items():
+            plan = plans.get(person.name, {})
+            root = plan.get("original", plan)
+            result["stage." + key] = root.get("stage", 0)
+            result["project." + key] = bool(root.get("done"))
+            result["cycles." + key] = root.get("cycles", 0)
+            result["goal." + key] = plan.get("active", {}).get("goal", "")
+            result["achievements." + key] = plan.get("achievements", 0)
+            result["abandoned." + key] = plan.get("abandoned", 0)
+            result["goal_stage." + key] = plan.get("stage", 0)
     return result
 
 
@@ -117,6 +149,8 @@ def apply_effect(r, s, e):
             ),
         )
     s["vars"].update(e.set)
+    for key, value in e.landmarks.items():
+        s.setdefault("landmarks", {})[key] = [s["time"], value]
     for key, change in e.increment.items():
         old = s["vars"].get(key, 0)
         if type(old) is not int:
@@ -274,11 +308,16 @@ def context(session):
     """游戏事实单独注入。普通状态块和模型文本没有写入权限。"""
     if not getattr(session, "game_rev", None):
         return ""
-    s = json.loads(session.game_json)
-    rules = frozen_rules(session)
+    rules,s = gameplay(session)
+    if rules.dialogue_entry:
+        from .turn import describe
+        return (
+            "\n【游戏实时状态】按实际位置、财物、队伍与战况推进剧情。"
+            "不要重复结算行记，不可伪造游戏事件或检定。\n" + describe(rules, s, query=getattr(session,"world_query",""), budget=getattr(session,"world_budget",640))
+        )
     values = facts(s, rules)
     near = {
-        p.name: [p.role, p.goal, s["notes"].get(k, [])[-2:], s["bonds"][k]]
+        p.name: [p.role, world.person_goal(p,s), s["notes"].get(k, [])[-2:], s["bonds"][k]]
         for k, p in rules.people.items()
         if values["npc." + k] == s["location"]
     }
@@ -317,8 +356,8 @@ def book_for_session(session, book):
     from types import SimpleNamespace
 
     entries = []
-    game = json.loads(session.game_json) if getattr(session, "game_rev", None) else None
-    values = facts(game, frozen_rules(session)) if game else {}
+    rules,game = gameplay(session) if getattr(session,"game_rev",None) else (None,None)
+    values = facts(game, rules) if game else {}
     changed = False
     for entry in getattr(book, "entries", None) or []:
         ext = entry.get("extensions") if isinstance(entry, dict) else None

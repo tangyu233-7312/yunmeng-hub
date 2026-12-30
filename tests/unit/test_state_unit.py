@@ -132,6 +132,40 @@ def test_apply_reply_degrades_on_broken_json() -> None:
     assert notes and "不是合法 JSON" in notes[0]
 
 
+def test_roleplay_state_recovers_paired_quotes_and_preserves_raw_text() -> None:
+    schema, _ = schemas.parse_schema(
+        [{"name": "线索", "type": "list"}, {"name": "行动建议", "type": "list"}]
+    )
+    session = _Session(schema=schema)
+    raw = '{"线索":["只露出半个"桐"字","写着\\"七\\""],"行动建议":["我问她落款的来历。"]}'
+    body, notes, meta = state_mod.apply_reply_with_meta(
+        session, f"她移开手指。<state>{raw}</state>", expire_suggestions=True
+    )
+    assert body == "她移开手指。" and meta["raw"] == raw
+    assert any("引号" in note for note in notes)
+    state = state_mod.load_state(session)
+    assert state["线索"] == ["只露出半个「桐」字", '写着"七"']
+    assert state["行动建议"] == ["我问她落款的来历。"]
+    assert "我问她落款的来历" not in state_mod.render_for_prompt(session)
+
+
+@pytest.mark.parametrize("block", [
+    "",
+    '<state>{"线索":["半个"桐字"]}</state>',
+    '<state>{"线索":["旧路"]}</state>',
+    '<state>{"行动建议":"我不想去了。"}</state>',
+])
+def test_roleplay_suggestions_expire_even_on_invalid_or_missing_state(block: str) -> None:
+    schema, _ = schemas.parse_schema(
+        [{"name": "线索", "type": "list"}, {"name": "行动建议", "type": "list"}]
+    )
+    session = _Session('{"线索":["旧路"],"行动建议":["我想去看桥。"]}', schema=schema)
+    state_mod.apply_reply(session, "序章", notify_missing=False)
+    assert state_mod.load_state(session)["行动建议"] == ["我想去看桥。"]
+    state_mod.apply_reply_with_meta(session, "桥已经塌了。" + block, expire_suggestions=True)
+    assert state_mod.load_state(session) == {"线索": ["旧路"], "行动建议": []}
+
+
 def test_render_for_prompt_is_empty_without_a_declared_schema() -> None:
     """★ 这张卡没定义状态栏、也没有任何状态 → 不注入任何协议。
 
